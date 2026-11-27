@@ -1,0 +1,36 @@
+[package]
+name = "notes-app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+age = "0.12"
+dirs = "7.0.0"
+fluent-bundle = "0.16.0"
+getrandom = "0.4"
+# Software rendering (tiny-skia) instead of the GPU renderer (wgpu): measured
+# on Windows 10 it needs 18-41 MB of RAM instead of 135-158 MB, and a notes
+# app doesn't need the GPU.
+iced = { version = "0.14.0", default-features = false, features = [
+    "tiny-skia",
+    "crisp",
+    "web-colors",
+    "linux-theme-detection",
+    "x11",
+    "wayland",
+    "highlighter",
+    "tokio",
+] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "tiff"] }
+oar-ocr = { version = "0.11", default-features = false, features = ["auto-download", "simd"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
+rfd = "0.18"
+sys-locale = "0.3.2"
+tokio = { version = "1", features = ["rt"] }
+unic-langid = "0.9.6"
+
+[profile.release]
+strip = true
+
+[dev-dependencies]
+iced_test = "0.14"
