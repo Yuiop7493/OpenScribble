@@ -58,8 +58,30 @@ fn main() -> iced::Result {
         .theme(THEME)
         .subscription(App::subscription)
         .exit_on_close_request(false)
-        .window_size(Size::new(1000.0, 700.0))
+        .window(window_settings())
         .run()
+}
+
+/// Size and icon of the window; on Linux also the application id, which the
+/// desktop matches with `openscribble.desktop` (taskbar icon and name).
+fn window_settings() -> window::Settings {
+    let icon = ::image::load_from_memory(include_bytes!("../assets/openscribble.png"))
+        .ok()
+        .and_then(|png| {
+            let rgba = png.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            window::icon::from_rgba(rgba.into_raw(), width, height).ok()
+        });
+    window::Settings {
+        size: Size::new(1000.0, 700.0),
+        icon,
+        #[cfg(target_os = "linux")]
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "openscribble".to_owned(),
+            ..Default::default()
+        },
+        ..window::Settings::default()
+    }
 }
 
 struct Note {

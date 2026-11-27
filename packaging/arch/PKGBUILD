@@ -1,0 +1,85 @@
+# Maintainer: Yuiop7493 <208020025+Yuiop7493@users.noreply.github.com>
+#
+# Two packages from one build, as the app comes in two versions:
+#   openscribble        with text recognition in photos (needs onnxruntime)
+#   openscribble-noocr  without it: smaller, no onnxruntime
+#
+# Build from GitHub:            makepkg -si
+# Build from a local checkout:  OPENSCRIBBLE_GIT=file:///path/to/OpenScribble makepkg -si
+# (the checkout needs the tag v$pkgver).
+
+pkgbase=openscribble
+pkgname=('openscribble' 'openscribble-noocr')
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Local-first notes app with Markdown, photos, text recognition and locked notes"
+arch=('x86_64')
+url="https://github.com/Yuiop7493/OpenScribble"
+license=('GPL-3.0-or-later')
+# winit opens these at run time (Wayland, or X11), so namcap can't see them.
+depends=(
+  'gcc-libs'
+  'glibc'
+  'hicolor-icon-theme'
+  'libx11'
+  'libxcursor'
+  'libxi'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'libxrandr'
+  'ttf-font'
+  'wayland'
+)
+makedepends=('cargo' 'git')
+checkdepends=('ttf-dejavu')
+optdepends=('xdg-desktop-portal: the file picker of "Add photo"')
+source=("$pkgbase::git+${OPENSCRIBBLE_GIT:-$url.git}#tag=v$pkgver")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgbase"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgbase"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # The version without OCR first, put aside; then the one with OCR, which
+  # reuses everything already compiled.
+  cargo build --frozen --release --no-default-features
+  cp target/release/openscribble openscribble-noocr
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgbase"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+_install_shared() {
+  install -Dm644 packaging/openscribble.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 assets/openscribble.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/openscribble"
+}
+
+package_openscribble() {
+  pkgdesc+=" (with text recognition)"
+  # Loaded only when a photo is read; the model itself downloads in the app.
+  depends+=('onnxruntime-cpu')
+  cd "$pkgbase"
+  install -Dm755 target/release/openscribble -t "$pkgdir/usr/bin"
+  _install_shared
+}
+
+package_openscribble-noocr() {
+  pkgdesc+=" (without text recognition)"
+  provides=('openscribble')
+  conflicts=('openscribble')
+  cd "$pkgbase"
+  install -Dm755 openscribble-noocr "$pkgdir/usr/bin/openscribble"
+  _install_shared
+}

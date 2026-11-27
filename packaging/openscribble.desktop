@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=OpenScribble
+GenericName=Notes
+GenericName[it]=Note
+Comment=Notes with Markdown, photos, text recognition and locked notes
+Comment[it]=Note con Markdown, foto, riconoscimento del testo e note bloccate
+Exec=openscribble
+Icon=openscribble
+Terminal=false
+Categories=Office;Utility;TextEditor;
+Keywords=notes;markdown;ocr;encryption;
+Keywords[it]=note;markdown;ocr;cifratura;
+StartupWMClass=openscribble

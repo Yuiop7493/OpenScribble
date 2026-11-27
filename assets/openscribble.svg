@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- OpenScribble: a page and a pencil. Drawn again as PNG by
+       packaging/draw-icon.ps1; keep the two in step. -->
+  <rect width="256" height="256" rx="56" fill="#89b4fa"/>
+  <rect x="60" y="40" width="120" height="170" rx="14" fill="#1e1e2e"/>
+  <g stroke="#89b4fa" stroke-width="10" stroke-linecap="round">
+    <line x1="84" y1="84" x2="156" y2="84"/>
+    <line x1="84" y1="116" x2="156" y2="116"/>
+    <line x1="84" y1="148" x2="128" y2="148"/>
+  </g>
+  <g transform="rotate(35 172 152)">
+    <rect x="160" y="72" width="24" height="18" rx="4" fill="#f38ba8"/>
+    <rect x="160" y="88" width="24" height="96" fill="#f9e2af"/>
+    <path d="M160 184 L184 184 L172 210 Z" fill="#fab387"/>
+    <path d="M167 199 L177 199 L172 210 Z" fill="#1e1e2e"/>
+  </g>
+</svg>
