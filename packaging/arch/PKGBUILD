@@ -4,13 +4,14 @@
 #   openscribble        with text recognition in photos (needs onnxruntime)
 #   openscribble-noocr  without it: smaller, no onnxruntime
 #
-# Build from GitHub:            makepkg -si
-# Build from a local checkout:  OPENSCRIBBLE_GIT=file:///path/to/OpenScribble makepkg -si
-# (the checkout needs the tag v$pkgver).
+# Build from GitHub:            makepkg -s
+# Build from a local checkout:  OPENSCRIBBLE_GIT=file:///path/to/OpenScribble makepkg -s
+# (the checkout needs the tag v$pkgver). Then install ONE of the two with
+# pacman -U: they conflict, so makepkg -i would try to install both.
 
 pkgbase=openscribble
 pkgname=('openscribble' 'openscribble-noocr')
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Local-first notes app with Markdown, photos, text recognition and locked notes"
 arch=('x86_64')

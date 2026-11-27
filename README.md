@@ -40,7 +40,7 @@ the two:
     cd packaging/arch
     makepkg -s                                        # sources from GitHub
     OPENSCRIBBLE_GIT=file://$HOME/OpenScribble makepkg -s   # or from a local checkout
-    sudo pacman -U openscribble-0.1.0-1-x86_64.pkg.tar.zst  # or openscribble-noocr-…
+    sudo pacman -U openscribble-0.1.1-1-x86_64.pkg.tar.zst  # or openscribble-noocr-…
 
 While the GitHub repository is private, use the SSH address instead:
 `OPENSCRIBBLE_GIT=ssh://git@github.com/Yuiop7493/OpenScribble.git makepkg -s`.
