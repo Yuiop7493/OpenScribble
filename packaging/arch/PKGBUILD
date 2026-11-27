@@ -33,6 +33,10 @@ depends=(
 makedepends=('cargo' 'git')
 checkdepends=('ttf-dejavu')
 optdepends=('xdg-desktop-portal: the file picker of "Add photo"')
+# !lto: makepkg's -flto turns the C code of some crates (ring, onig) into GCC
+# LTO objects that Rust's linker (lld) can't read. !debug: the release
+# profile already strips the binary, so a debug package would be empty.
+options=('!lto' '!debug')
 source=("$pkgbase::git+${OPENSCRIBBLE_GIT:-$url.git}#tag=v$pkgver")
 sha256sums=('SKIP')
 

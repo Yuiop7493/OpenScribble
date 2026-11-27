@@ -30,6 +30,21 @@ Install [Rust](https://rustup.rs), then:
 The version without OCR is smaller (about 16 MB instead of 36) and needs no
 ONNX Runtime; everything else works the same.
 
+## Arch Linux
+
+`packaging/arch/PKGBUILD` builds both versions from the same sources, as two
+packages: `openscribble` (with text recognition; it brings `onnxruntime-cpu`
+from the Arch repositories) and `openscribble-noocr` (without). Install one of
+the two:
+
+    cd packaging/arch
+    makepkg -s                                        # sources from GitHub
+    OPENSCRIBBLE_GIT=file://$HOME/OpenScribble makepkg -s   # or from a local checkout
+    sudo pacman -U openscribble-0.1.0-1-x86_64.pkg.tar.zst  # or openscribble-noocr-…
+
+The app then appears in the application menu. It runs on Wayland and on
+X11; "Add photo" uses the desktop's file picker (`xdg-desktop-portal`).
+
 ## Reading text in photos (OCR)
 
 The text is read on your computer by PaddleOCR PP-OCRv6 models (Latin
