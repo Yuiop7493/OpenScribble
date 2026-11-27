@@ -3,8 +3,8 @@
 
 use std::sync::OnceLock;
 
-use fluent_bundle::FluentResource;
 use fluent_bundle::concurrent::FluentBundle;
+use fluent_bundle::{FluentArgs, FluentResource};
 use unic_langid::LanguageIdentifier;
 
 /// Every translation shipped with the app. The first one is the fallback
@@ -56,14 +56,23 @@ fn bundle(tag: &str, source: &str) -> FluentBundle<FluentResource> {
 
 /// The text for `id` in the user's language.
 pub fn t(id: &str) -> String {
+    t_with(id, &[])
+}
+
+/// The text for `id`, filling in `{ $name }` placeholders.
+pub fn t_with(id: &str, args: &[(&str, String)]) -> String {
     let bundles = BUNDLES.get().expect("i18n::init() runs first");
+    let mut values = FluentArgs::new();
+    for (name, value) in args {
+        values.set(*name, value.clone());
+    }
     bundles
         .iter()
         .find_map(|bundle| {
             let pattern = bundle.get_message(id)?.value()?;
             Some(
                 bundle
-                    .format_pattern(pattern, None, &mut vec![])
+                    .format_pattern(pattern, Some(&values), &mut vec![])
                     .into_owned(),
             )
         })

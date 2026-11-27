@@ -1,13 +1,14 @@
-//! Notes are Markdown files in one folder, so they stay readable without
-//! this app. Locked notes are the same files encrypted (`.md.age`, see
-//! `crypto`).
+//! Notes are Markdown (`.md`) or plain text (`.txt`) files in one folder, so
+//! they stay readable without this app. Locked notes are the same files
+//! encrypted (`.md.age`, `.txt.age`; see `crypto`).
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// `Documents/OpenScribble`, or `~/OpenScribble` if the system has no Documents folder.
+/// `Documents/OpenScribble`, or `~/OpenScribble` if the system has no
+/// Documents folder.
 pub fn default_folder() -> PathBuf {
     dirs::document_dir()
         .or_else(dirs::home_dir)
@@ -15,26 +16,72 @@ pub fn default_folder() -> PathBuf {
         .join("OpenScribble")
 }
 
-/// True for a locked note's file (`<random>.md.age`).
-pub fn is_locked(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| {
-        name.to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(".md.age")
-    })
+/// Markdown (with formatting and photos) or plain text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Markdown,
+    Text,
 }
 
-/// All notes in `folder` (`.md`, or `.md.age` when locked), most recently
-/// changed first.
+impl Kind {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Kind::Markdown => "md",
+            Kind::Text => "txt",
+        }
+    }
+}
+
+fn lowercase_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+
+pub fn kind(path: &Path) -> Kind {
+    let name = lowercase_name(path);
+    if name.trim_end_matches(".age").ends_with(".txt") {
+        Kind::Text
+    } else {
+        Kind::Markdown
+    }
+}
+
+/// True for a locked note's file (`.md.age` or `.txt.age`).
+pub fn is_locked(path: &Path) -> bool {
+    let name = lowercase_name(path);
+    name.ends_with(".md.age") || name.ends_with(".txt.age")
+}
+
+/// A note's file name without `.md`, `.txt` and `.age`.
+pub fn display_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut end = name.len();
+    for suffix in [".age", ".md", ".txt"] {
+        if name[..end].to_ascii_lowercase().ends_with(suffix) {
+            end -= suffix.len();
+        }
+    }
+    name[..end].to_owned()
+}
+
+/// True for the 16 hex digits given to locked files whose names are hidden.
+pub fn is_random_name(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// All notes in `folder`, most recently changed first.
 pub fn list_notes(folder: &Path) -> io::Result<Vec<PathBuf>> {
     let mut notes: Vec<(SystemTime, PathBuf)> = fs::read_dir(folder)?
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.path())
         .filter(|path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let name = name.to_ascii_lowercase();
-            name.ends_with(".md") || name.ends_with(".md.age")
+            let name = lowercase_name(path);
+            [".md", ".txt", ".md.age", ".txt.age"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
         })
         .map(|path| {
             let modified = fs::metadata(&path)
@@ -69,15 +116,21 @@ pub fn save(path: &Path, text: &str) -> io::Result<()> {
     write_atomic(path, text.as_bytes())
 }
 
-/// `Untitled.md`, or `Untitled 2.md`, `Untitled 3.md`... if taken.
-pub fn new_note_path(folder: &Path, base: &str) -> PathBuf {
+/// `<dir>/<base>.<suffix>`, or with ` 2`, ` 3`... (`separator` + number)
+/// after the base if taken.
+pub fn unused_name(dir: &Path, base: &str, suffix: &str, separator: &str) -> PathBuf {
     (1..)
         .map(|n| match n {
-            1 => folder.join(format!("{base}.md")),
-            n => folder.join(format!("{base} {n}.md")),
+            1 => dir.join(format!("{base}.{suffix}")),
+            n => dir.join(format!("{base}{separator}{n}.{suffix}")),
         })
         .find(|path| !path.exists())
         .expect("some file name is free")
+}
+
+/// `Untitled.md`, or `Untitled 2.md`... if taken.
+pub fn new_note_path(folder: &Path, base: &str, kind: Kind) -> PathBuf {
+    unused_name(folder, base, kind.extension(), " ")
 }
 
 /// A file name made from a note title, without the characters Windows or
@@ -128,6 +181,19 @@ fn plain_name(text: &str, max: usize) -> String {
         .collect()
 }
 
+/// A plain file name (without extension) for a copy of the photo at `source`.
+pub fn photo_stem(source: &Path) -> String {
+    let stem = plain_name(
+        &source.file_stem().unwrap_or_default().to_string_lossy(),
+        40,
+    );
+    if stem.trim_matches('-').is_empty() {
+        "photo".to_owned()
+    } else {
+        stem
+    }
+}
+
 /// The photo's extension, lowercase and safe for a file name.
 pub fn photo_extension(source: &Path) -> String {
     let ext = plain_name(&source.extension().unwrap_or_default().to_string_lossy(), 5);
@@ -143,29 +209,16 @@ pub fn photo_extension(source: &Path) -> String {
 pub fn unused_photo_path(folder: &Path, stem: &str, ext: &str) -> io::Result<(PathBuf, String)> {
     let photos = folder.join("photos");
     fs::create_dir_all(&photos)?;
-    let name = (1..)
-        .map(|n| match n {
-            1 => format!("{stem}.{ext}"),
-            n => format!("{stem}-{n}.{ext}"),
-        })
-        .find(|name| !photos.join(name).exists())
-        .expect("some file name is free");
-    Ok((photos.join(&name), format!("photos/{name}")))
+    let path = unused_name(&photos, stem, ext, "-");
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let link = format!("photos/{name}");
+    Ok((path, link))
 }
 
 /// Copies a photo into `<folder>/photos/` under a plain, unused file name.
 /// Returns the link to put in the note (`photos/name.jpg`).
 pub fn import_photo(folder: &Path, source: &Path) -> io::Result<String> {
-    let stem = plain_name(
-        &source.file_stem().unwrap_or_default().to_string_lossy(),
-        40,
-    );
-    let stem = if stem.trim_matches('-').is_empty() {
-        "photo".to_owned()
-    } else {
-        stem
-    };
-    let (copy, link) = unused_photo_path(folder, &stem, &photo_extension(source))?;
+    let (copy, link) = unused_photo_path(folder, &photo_stem(source), &photo_extension(source))?;
     fs::copy(source, &copy)?;
     Ok(link)
 }
@@ -198,4 +251,20 @@ pub fn append(path: &Path, snippet: &str) -> io::Result<()> {
     text.push_str(separator(&text));
     text.push_str(snippet);
     save(path, &text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn note_names_and_kinds() {
+        assert_eq!(kind(Path::new("a.TXT")), Kind::Text);
+        assert_eq!(kind(Path::new("a.txt.age")), Kind::Text);
+        assert_eq!(kind(Path::new("a.md.age")), Kind::Markdown);
+        assert!(is_locked(Path::new("x.txt.age")) && !is_locked(Path::new("x.txt")));
+        assert_eq!(display_name(Path::new("Bank PINs.md.age")), "Bank PINs");
+        assert_eq!(display_name(Path::new("list.txt")), "list");
+        assert!(is_random_name("0123456789abcdef") && !is_random_name("Bank PINs"));
+    }
 }

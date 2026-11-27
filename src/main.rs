@@ -1,29 +1,38 @@
-//! OpenScribble: a local-first notes app. Plain Markdown files in one folder, a native UI
-//! (iced, no web view), autosave, text recognition in photos that runs on
-//! this computer, and notes you can lock with a password. Google Drive comes
-//! later.
+//! OpenScribble: a local-first notes app. Markdown or plain text files in one
+//! folder, a native UI (iced, no web view), autosave, photos inside the text,
+//! text recognition in photos that runs on this computer (optional), and
+//! notes you can lock with a password.
 
 // Release builds on Windows open no console window next to the app.
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod crypto;
+mod editor;
 mod i18n;
+#[cfg(feature = "ocr")]
 mod ocr;
+mod photos;
+mod settings;
 mod storage;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crypto::{MasterKey, UnlockError};
-use i18n::t;
-use iced::widget::text_editor::{Action, Edit, Motion};
+use editor::{MarkdownLook, Tool};
+use i18n::{t, t_with};
+use iced::widget::text_editor::{Action, Binding, Edit, KeyPress};
 use iced::widget::{
-    button, column, container, operation, row, scrollable, text, text_editor, text_input,
+    button, checkbox, column, container, image, markdown, operation, row, scrollable, text,
+    text_editor, text_input, tooltip,
 };
 use iced::{
-    Alignment, Element, Fill, Font, Size, Subscription, Task, Theme, highlighter, time, window,
+    Alignment, Element, Fill, Font, Size, Subscription, Task, Theme, font, keyboard, time, window,
 };
+use settings::{OcrModel, Settings};
+use storage::Kind;
 
 /// How long typing has to pause before the open note is written to disk.
 const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
@@ -38,12 +47,15 @@ const MIN_PASSWORD_CHARS: usize = 8;
 const PASSWORD_FIELD: &str = "password";
 const REPEAT_FIELD: &str = "password-repeat";
 
+const THEME: Theme = Theme::CatppuccinMocha;
+
 fn main() -> iced::Result {
+    #[cfg(feature = "ocr")]
     ocr::use_app_folder_for_models();
     i18n::init();
     iced::application(App::new, App::update, App::view)
         .title(App::title)
-        .theme(Theme::CatppuccinMocha)
+        .theme(THEME)
         .subscription(App::subscription)
         .exit_on_close_request(false)
         .window_size(Size::new(1000.0, 700.0))
@@ -61,6 +73,27 @@ impl Note {
     fn locked(&self) -> bool {
         storage::is_locked(&self.path)
     }
+
+    fn kind(&self) -> Kind {
+        storage::kind(&self.path)
+    }
+
+    /// What the list of notes shows.
+    fn label(&self) -> String {
+        match (&self.title, self.locked()) {
+            (Some(title), true) => format!("🔒 {title}"),
+            (Some(title), false) => title.clone(),
+            (None, true) => {
+                let name = storage::display_name(&self.path);
+                if storage::is_random_name(&name) {
+                    format!("🔒 {}", t("locked-note"))
+                } else {
+                    format!("🔒 {name}")
+                }
+            }
+            (None, false) => t("untitled"),
+        }
+    }
 }
 
 enum Status {
@@ -69,7 +102,9 @@ enum Status {
     Error(String),
 }
 
-/// A screen shown in place of the editor.
+/// A screen shown in place of the note.
+// Without OCR some screens and messages are never used.
+#[cfg_attr(not(feature = "ocr"), allow(dead_code))]
 enum Modal {
     None,
     /// Asks for the password, or the recovery code.
@@ -88,6 +123,11 @@ enum Modal {
     },
     /// Shows the recovery code, once, right after the key is created.
     RecoveryCode(String),
+    /// A photo was picked for a Markdown note: put it in, or read its text?
+    PhotoChoice(PathBuf),
+    /// Reading the photo needs a model that isn't downloaded yet.
+    ConfirmDownload(PathBuf),
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,6 +142,12 @@ enum NewPassword {
 enum AfterUnlock {
     LockCurrent,
     Open(usize),
+}
+
+/// The visual view of the open Markdown note, shown instead of the text.
+struct Visual {
+    items: Vec<markdown::Item>,
+    photos: HashMap<String, image::Handle>,
 }
 
 struct App {
@@ -122,21 +168,40 @@ struct App {
     key: Option<MasterKey>,
     modal: Modal,
     after_unlock: Option<AfterUnlock>,
+    settings: Settings,
+    /// Where the settings are saved; `None` in tests.
+    settings_file: Option<PathBuf>,
+    visual: Option<Visual>,
+    downloading: bool,
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "ocr"), allow(dead_code))]
 enum Message {
     Select(usize),
-    NewNote,
+    NewNote(Kind),
     Edit(Action),
+    Format(Tool),
+    ToggleVisual,
+    PhotosShown(Vec<(String, image::Handle)>),
+    LinkClicked(String),
     AutosaveTick,
     CloseRequested,
     AddPhoto,
     PhotoPicked(Option<PathBuf>),
+    InsertPhoto,
+    ExtractText,
+    ConfirmDownload,
     PhotoRead {
         note: PathBuf,
         text: Result<String, String>,
     },
+    ShowSettings,
+    ChooseModel(OcrModel),
+    HideLockedNames(bool),
+    DownloadModel,
+    ModelDownloaded(Result<(), String>),
+    DeleteModel,
     ToggleLock,
     LockSession,
     ShowUnlock,
@@ -160,9 +225,14 @@ impl App {
             .nth(1)
             .map(PathBuf::from)
             .unwrap_or_else(storage::default_folder);
-        Self::with_folder(folder)
+        let mut app = Self::with_folder(folder);
+        let file = settings::default_path();
+        app.settings = settings::load(&file);
+        app.settings_file = Some(file);
+        app
     }
 
+    /// The app on `folder`, with default settings that aren't saved.
     fn with_folder(folder: PathBuf) -> Self {
         let mut app = Self {
             has_key: crypto::has_key(&folder),
@@ -179,6 +249,10 @@ impl App {
             key: None,
             modal: Modal::None,
             after_unlock: None,
+            settings: Settings::default(),
+            settings_file: None,
+            visual: None,
+            downloading: false,
         };
 
         let listed =
@@ -220,10 +294,10 @@ impl App {
                 }
                 self.open(index);
             }
-            Message::NewNote => {
+            Message::NewNote(kind) => {
                 if self.save() {
                     self.close_modal();
-                    let path = storage::new_note_path(&self.folder, &t("untitled"));
+                    let path = storage::new_note_path(&self.folder, &t("untitled"), kind);
                     match storage::save(&path, "") {
                         Ok(()) => {
                             self.notes.insert(0, Note { path, title: None });
@@ -244,6 +318,26 @@ impl App {
                     self.edited(index);
                 }
             }
+            Message::Format(tool) => {
+                if let Some(index) = self.current
+                    && self.notes[index].kind() == Kind::Markdown
+                    && self.visual.is_none()
+                {
+                    editor::apply(&mut self.content, tool);
+                    self.edited(index);
+                }
+            }
+            Message::ToggleVisual => {
+                if self.visual.take().is_none() {
+                    return self.show_visual();
+                }
+            }
+            Message::PhotosShown(loaded) => {
+                if let Some(visual) = &mut self.visual {
+                    visual.photos.extend(loaded);
+                }
+            }
+            Message::LinkClicked(url) => open_link(&url),
             Message::AutosaveTick => {
                 if self.last_edit.elapsed() >= AUTOSAVE_DELAY {
                     self.save();
@@ -261,8 +355,35 @@ impl App {
             }
             Message::PhotoPicked(None) => {}
             Message::PhotoPicked(Some(source)) => {
-                if let Some(index) = self.current {
-                    return self.add_photo(index, &source);
+                let Some(index) = self.current else {
+                    return Task::none();
+                };
+                match self.notes[index].kind() {
+                    Kind::Text => return self.read_photo(source),
+                    Kind::Markdown if cfg!(feature = "ocr") => {
+                        self.modal = Modal::PhotoChoice(source);
+                    }
+                    Kind::Markdown => self.insert_photo(index, &source),
+                }
+            }
+            Message::InsertPhoto => {
+                if let Modal::PhotoChoice(source) = std::mem::replace(&mut self.modal, Modal::None)
+                    && let Some(index) = self.current
+                {
+                    self.insert_photo(index, &source);
+                }
+            }
+            Message::ExtractText => {
+                if let Modal::PhotoChoice(source) = std::mem::replace(&mut self.modal, Modal::None)
+                {
+                    return self.read_photo(source);
+                }
+            }
+            Message::ConfirmDownload => {
+                if let Modal::ConfirmDownload(source) =
+                    std::mem::replace(&mut self.modal, Modal::None)
+                {
+                    return self.start_reading(source);
                 }
             }
             Message::PhotoRead { note, text } => {
@@ -273,11 +394,34 @@ impl App {
                     }
                     Ok(text) => {
                         self.notice = None;
-                        self.append_to(&note, &format!("{}\n", text.trim()));
+                        self.add_to_note(&note, &format!("{}\n", text.trim()));
                     }
                     Err(error) => self.notice = Some(format!("{}: {error}", t("error"))),
                 }
             }
+            Message::ShowSettings => {
+                if self.save() {
+                    self.close_modal();
+                    self.modal = Modal::Settings;
+                }
+            }
+            Message::ChooseModel(model) => {
+                self.settings.ocr_model = model;
+                self.save_settings();
+            }
+            Message::HideLockedNames(hide) => {
+                self.settings.hide_locked_names = hide;
+                self.save_settings();
+            }
+            Message::DownloadModel => return self.download_model(),
+            Message::ModelDownloaded(result) => {
+                self.downloading = false;
+                self.notice = Some(match result {
+                    Ok(()) => t("model-downloaded"),
+                    Err(error) => format!("{}: {error}", t("error")),
+                });
+            }
+            Message::DeleteModel => self.delete_model(),
             Message::ToggleLock => {
                 let Some(index) = self.current else {
                     return Task::none();
@@ -307,6 +451,7 @@ impl App {
                     && self.notes[index].locked()
                 {
                     self.current = None;
+                    self.visual = None;
                     self.content = text_editor::Content::new();
                 }
                 for note in self.notes.iter_mut().filter(|note| note.locked()) {
@@ -449,12 +594,6 @@ impl App {
                 .iter()
                 .enumerate()
                 .fold(column![].spacing(2), |list, (index, note)| {
-                    let title = match (&note.title, note.locked()) {
-                        (Some(title), true) => format!("🔒 {title}"),
-                        (Some(title), false) => title.clone(),
-                        (None, true) => format!("🔒 {}", t("locked-note")),
-                        (None, false) => t("untitled"),
-                    };
                     let style: fn(&Theme, button::Status) -> button::Style =
                         if self.current == Some(index) {
                             button::secondary
@@ -462,10 +601,14 @@ impl App {
                             button::text
                         };
                     list.push(
-                        button(text(title).size(14).wrapping(text::Wrapping::WordOrGlyph))
-                            .width(Fill)
-                            .style(style)
-                            .on_press(Message::Select(index)),
+                        button(
+                            text(note.label())
+                                .size(14)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        )
+                        .width(Fill)
+                        .style(style)
+                        .on_press(Message::Select(index)),
                     )
                 });
 
@@ -476,35 +619,35 @@ impl App {
             ]
             .spacing(6)
             .into(),
-            (None, true) => small_button(t("unlock"), Some(Message::ShowUnlock)).into(),
+            (None, true) => small_button(t("unlock"), Some(Message::ShowUnlock)),
             (None, false) => column![].into(),
         };
 
         let sidebar = column![
-            button(text(t("new-note")))
-                .width(Fill)
-                .on_press(Message::NewNote),
+            row![
+                button(text(t("new-note")))
+                    .width(Fill)
+                    .on_press(Message::NewNote(Kind::Markdown)),
+                button(text(t("new-text")))
+                    .style(button::secondary)
+                    .on_press(Message::NewNote(Kind::Text)),
+            ]
+            .spacing(6),
             scrollable(list).height(Fill),
             key_buttons,
+            small_button(t("settings"), Some(Message::ShowSettings)),
             text(format!("{}: {}", t("folder"), self.folder.display()))
                 .size(11)
                 .wrapping(text::Wrapping::WordOrGlyph),
         ]
         .spacing(10)
         .padding(10)
-        .width(240);
+        .width(260);
 
         let main: Element<'_, Message> = if let Some(form) = self.modal_view() {
             form
-        } else if self.current.is_some() {
-            text_editor(&self.content)
-                .placeholder(t("placeholder"))
-                .on_action(Message::Edit)
-                .highlight("md", highlighter::Theme::Base16Mocha)
-                .size(16)
-                .padding(16)
-                .height(Fill)
-                .into()
+        } else if let Some(index) = self.current {
+            self.note_view(index)
         } else {
             container(text(t("no-notes"))).center(Fill).into()
         };
@@ -517,22 +660,32 @@ impl App {
         if let Some(notice) = &self.notice {
             status = format!("{status} · {notice}");
         }
-        let note_open = self.current.is_some() && matches!(self.modal, Modal::None);
+        // The note's buttons work in the text view, with no screen on top.
+        let usable = self.current.filter(|_| {
+            matches!(self.modal, Modal::None) && self.visual.is_none() && !self.reading_photo
+        });
         let locked = self.current.is_some_and(|index| self.notes[index].locked());
-        let lock_label = t(if locked { "remove-lock" } else { "lock-note" });
-        let note_tools = row![
+        let text_note = self
+            .current
+            .is_some_and(|index| self.notes[index].kind() == Kind::Text);
+        let photo_button = (!text_note || cfg!(feature = "ocr")).then(|| {
+            small_button(
+                t(if text_note { "read-photo" } else { "add-photo" }),
+                usable.map(|_| Message::AddPhoto),
+            )
+        });
+        let mut note_tools = row![
             text(status).size(12).width(Fill),
             small_button(
-                lock_label,
-                (note_open && !self.reading_photo).then_some(Message::ToggleLock)
-            ),
-            small_button(
-                t("add-photo"),
-                (note_open && !self.reading_photo).then_some(Message::AddPhoto)
+                t(if locked { "remove-lock" } else { "lock-note" }),
+                usable.map(|_| Message::ToggleLock),
             ),
         ]
         .spacing(10)
         .align_y(Alignment::Center);
+        if let Some(photo_button) = photo_button {
+            note_tools = note_tools.push(photo_button);
+        }
 
         row![
             container(sidebar).style(|theme: &Theme| {
@@ -544,7 +697,78 @@ impl App {
         .into()
     }
 
-    /// The password screens, if one is showing.
+    /// The open note: its text, or the visual view of a Markdown note.
+    fn note_view(&self, index: usize) -> Element<'_, Message> {
+        if self.notes[index].kind() == Kind::Text {
+            return text_editor(&self.content)
+                .placeholder(t("placeholder"))
+                .on_action(Message::Edit)
+                .size(16)
+                .padding(16)
+                .height(Fill)
+                .into();
+        }
+        let body: Element<'_, Message> = match &self.visual {
+            Some(visual) => {
+                let settings = markdown::Settings::with_text_size(
+                    16,
+                    markdown::Style::from_palette(THEME.palette()),
+                );
+                let viewer = NoteViewer {
+                    photos: &visual.photos,
+                };
+                scrollable(
+                    container(markdown::view_with(&visual.items, settings, &viewer)).padding(16),
+                )
+                .height(Fill)
+                .into()
+            }
+            None => text_editor(&self.content)
+                .highlight_with::<MarkdownLook>((), editor::format)
+                .placeholder(t("placeholder"))
+                .on_action(Message::Edit)
+                .key_binding(shortcuts)
+                .size(16)
+                .padding(16)
+                .height(Fill)
+                .into(),
+        };
+        column![self.toolbar(), body].spacing(6).into()
+    }
+
+    /// The formatting buttons, and the switch between text and visual view.
+    fn toolbar(&self) -> Element<'_, Message> {
+        let visual = self.visual.is_some();
+        let switch = small_button(
+            t(if visual { "edit" } else { "preview" }),
+            Some(Message::ToggleVisual),
+        );
+        if visual {
+            return row![container(text("")).width(Fill), switch].into();
+        }
+        let bold = Font {
+            weight: font::Weight::Bold,
+            ..Font::DEFAULT
+        };
+        let italic = Font {
+            style: font::Style::Italic,
+            ..Font::DEFAULT
+        };
+        let tools = row![
+            tool_button("B", bold, Tool::Bold, t("tool-bold")),
+            tool_button("I", italic, Tool::Italic, t("tool-italic")),
+            tool_button("H", bold, Tool::Heading, t("tool-heading")),
+            tool_button("•", Font::DEFAULT, Tool::List, t("tool-list")),
+            tool_button("☐", Font::DEFAULT, Tool::Checklist, t("tool-checklist")),
+            tool_button("</>", Font::MONOSPACE, Tool::Code, t("tool-code")),
+        ]
+        .spacing(4);
+        row![container(tools).width(Fill), switch]
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    /// The screens shown in place of the note, if one is showing.
     fn modal_view(&self) -> Option<Element<'_, Message>> {
         let form = match &self.modal {
             Modal::None => return None,
@@ -604,12 +828,92 @@ impl App {
                     .style(container::rounded_box),
                 button(text(t("recovery-done"))).on_press(Message::RecoveryNoted),
             ],
+            Modal::PhotoChoice(source) => column![
+                text(t("photo-choice-title")).size(20),
+                text(
+                    source
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                )
+                .size(13),
+                row![
+                    button(text(t("insert-photo"))).on_press(Message::InsertPhoto),
+                    button(text(t("extract-text"))).on_press(Message::ExtractText),
+                    button(text(t("cancel")))
+                        .style(button::secondary)
+                        .on_press(Message::CancelModal),
+                ]
+                .spacing(10),
+            ],
+            Modal::ConfirmDownload(_) => {
+                let model = self.settings.ocr_model;
+                let hint = t_with(
+                    "download-hint",
+                    &[
+                        ("model", model_title(model)),
+                        ("mb", model.megabytes().to_string()),
+                    ],
+                );
+                column![
+                    text(t("download-title")).size(20),
+                    text(hint).size(13),
+                    form_buttons(t("download"), Some(Message::ConfirmDownload)),
+                ]
+            }
+            Modal::Settings => self.settings_form(),
         };
         Some(
-            container(form.spacing(14).max_width(460))
+            container(form.spacing(14).max_width(520))
                 .center(Fill)
                 .into(),
         )
+    }
+
+    fn settings_form(&self) -> iced::widget::Column<'_, Message> {
+        #[allow(unused_mut)]
+        let mut form = column![text(t("settings")).size(20)];
+        #[cfg(feature = "ocr")]
+        {
+            let chosen = self.settings.ocr_model;
+            let mut models = column![text(t("ocr-section")).size(16)].spacing(8);
+            for model in OcrModel::ALL {
+                let state = t(if ocr::models_ready(model) {
+                    "model-ready"
+                } else {
+                    "model-missing"
+                });
+                let label = format!("{} ({state})", t(&format!("model-{}", model.name())));
+                models = models.push(iced::widget::radio(
+                    label,
+                    model,
+                    Some(chosen),
+                    Message::ChooseModel,
+                ));
+            }
+            let action = if ocr::models_ready(chosen) {
+                small_button(t("delete-model"), Some(Message::DeleteModel))
+            } else {
+                small_button(
+                    t(if self.downloading {
+                        "working"
+                    } else {
+                        "download"
+                    }),
+                    (!self.downloading).then_some(Message::DownloadModel),
+                )
+            };
+            form = form.push(models).push(action);
+        }
+        form.push(text(t("lock-section")).size(16))
+            .push(
+                checkbox(self.settings.hide_locked_names)
+                    .label(t("hide-names"))
+                    .on_toggle(Message::HideLockedNames),
+            )
+            .push(text(t("hide-names-hint")).size(12))
+            .push(button(text(t("close"))).on_press(Message::CancelModal))
     }
 
     /// Loads note `index` into the editor.
@@ -628,6 +932,7 @@ impl App {
             Ok(text) => {
                 self.content = text_editor::Content::with_text(&text);
                 self.current = Some(index);
+                self.visual = None;
                 self.dirty = false;
                 self.status = Status::Saved;
                 if !self.reading_photo {
@@ -677,6 +982,14 @@ impl App {
         }
     }
 
+    fn save_settings(&mut self) {
+        if let Some(file) = &self.settings_file
+            && let Err(error) = settings::save(file, &self.settings)
+        {
+            self.status = Status::Error(error.to_string());
+        }
+    }
+
     /// Replaces the editor's text with what was just written to disk (only
     /// photo links differ), keeping the cursor where it was.
     fn reload(&mut self, text: &str) {
@@ -697,7 +1010,9 @@ impl App {
                 cursor.selection = None;
                 self.content.move_to(cursor);
             }
-            None => self.content.perform(Action::Move(Motion::DocumentEnd)),
+            None => self
+                .content
+                .perform(Action::Move(text_editor::Motion::DocumentEnd)),
         }
         self.dirty = false;
         self.status = Status::Saved;
@@ -705,7 +1020,14 @@ impl App {
 
     fn lock(&mut self, index: usize, key: &MasterKey) {
         let text = self.content.text();
-        match crypto::lock_note(&self.folder, &self.notes[index].path, &text, key) {
+        let note = &self.notes[index];
+        let base_name = note
+            .title
+            .as_deref()
+            .and_then(storage::file_name_for)
+            .unwrap_or_else(|| storage::display_name(&note.path));
+        let hide_names = self.settings.hide_locked_names;
+        match crypto::lock_note(&self.folder, &note.path, &text, key, hide_names, &base_name) {
             Ok((path, text)) => {
                 self.notes[index].path = path;
                 self.reload(&text);
@@ -717,18 +1039,17 @@ impl App {
 
     fn remove_lock(&mut self, index: usize, key: &MasterKey) {
         let text = self.content.text();
-        let base_name = self.notes[index]
-            .title
-            .as_deref()
-            .and_then(storage::file_name_for)
-            .unwrap_or_else(|| t("untitled"));
-        match crypto::unlock_note(
-            &self.folder,
-            &self.notes[index].path,
-            &text,
-            key,
-            &base_name,
-        ) {
+        let note = &self.notes[index];
+        let name = storage::display_name(&note.path);
+        let base_name = if storage::is_random_name(&name) {
+            note.title
+                .as_deref()
+                .and_then(storage::file_name_for)
+                .unwrap_or_else(|| t("untitled"))
+        } else {
+            name
+        };
+        match crypto::unlock_note(&self.folder, &note.path, &text, key, &base_name) {
             Ok((path, text)) => {
                 self.notes[index].path = path;
                 self.reload(&text);
@@ -785,51 +1106,54 @@ impl App {
         }
     }
 
-    /// Copies the photo into the notes folder (encrypted for a locked note),
-    /// links it at the end of note `index` and starts reading its text in the
-    /// background.
-    fn add_photo(&mut self, index: usize, source: &Path) -> Task<Message> {
-        let note = self.notes[index].path.clone();
+    /// Switches the open Markdown note to the visual view, loading its photos
+    /// in the background.
+    fn show_visual(&mut self) -> Task<Message> {
+        let text = self.content.text();
+        let links = storage::photo_links(&text);
+        self.visual = Some(Visual {
+            items: markdown::parse(&text).collect(),
+            photos: HashMap::new(),
+        });
+        let (folder, key) = (self.folder.clone(), self.key.clone());
+        Task::perform(
+            blocking(move || photos::load_for_display(&folder, &links, key.as_ref())),
+            Message::PhotosShown,
+        )
+    }
+
+    /// Copies the photo into the notes folder (encrypted for a locked note)
+    /// and puts it in the note at the cursor.
+    fn insert_photo(&mut self, index: usize, source: &Path) {
         let imported = match &self.key {
             Some(key) if self.notes[index].locked() => {
-                crypto::import_photo(&self.folder, source, key)
+                crypto::import_photo(&self.folder, source, key, self.settings.hide_locked_names)
             }
             _ => storage::import_photo(&self.folder, source).map_err(|error| error.to_string()),
         };
         match imported {
-            Ok(link) => {
-                self.append_to(&note, &format!("![]({link})\n"));
-                self.reading_photo = true;
-                let notice = if ocr::models_ready() {
-                    "reading-photo"
-                } else {
-                    "downloading-models"
-                };
-                self.notice = Some(t(notice));
-                Task::perform(read_text(source.to_path_buf()), move |text| {
-                    Message::PhotoRead { note, text }
-                })
-            }
-            Err(error) => {
-                self.notice = Some(format!("{}: {error}", t("error")));
-                Task::none()
-            }
+            Ok(link) => self.insert_at_cursor(index, &format!("![]({link})\n")),
+            Err(error) => self.notice = Some(format!("{}: {error}", t("error"))),
         }
     }
 
-    /// Adds `snippet` at the end of a note: through the editor if it's the
-    /// open note, otherwise straight to its file.
-    fn append_to(&mut self, note: &Path, snippet: &str) {
+    /// Pastes `snippet` at the cursor, on a line of its own.
+    fn insert_at_cursor(&mut self, index: usize, snippet: &str) {
+        let snippet = if self.content.cursor().position.column > 0 {
+            format!("\n{snippet}")
+        } else {
+            snippet.to_owned()
+        };
+        self.content
+            .perform(Action::Edit(Edit::Paste(Arc::new(snippet))));
+        self.edited(index);
+    }
+
+    /// Adds text to a note: at the cursor if it's the open note, otherwise at
+    /// the end of its file.
+    fn add_to_note(&mut self, note: &Path, snippet: &str) {
         match self.current.filter(|&index| self.notes[index].path == note) {
-            Some(index) => {
-                let separator = storage::separator(&self.content.text());
-                self.content.perform(Action::Move(Motion::DocumentEnd));
-                self.content
-                    .perform(Action::Edit(Edit::Paste(Arc::new(format!(
-                        "{separator}{snippet}"
-                    )))));
-                self.edited(index);
-            }
+            Some(index) => self.insert_at_cursor(index, snippet),
             None => {
                 let appended = match &self.key {
                     _ if !storage::is_locked(note) => {
@@ -844,6 +1168,142 @@ impl App {
             }
         }
     }
+
+    /// Reads the text in a photo into the open note, asking first if the
+    /// model still has to be downloaded.
+    #[cfg(feature = "ocr")]
+    fn read_photo(&mut self, source: PathBuf) -> Task<Message> {
+        if !ocr::models_ready(self.settings.ocr_model) {
+            self.modal = Modal::ConfirmDownload(source);
+            return Task::none();
+        }
+        self.start_reading(source)
+    }
+
+    #[cfg(feature = "ocr")]
+    fn start_reading(&mut self, source: PathBuf) -> Task<Message> {
+        let Some(index) = self.current else {
+            return Task::none();
+        };
+        let note = self.notes[index].path.clone();
+        let model = self.settings.ocr_model;
+        self.reading_photo = true;
+        self.notice = Some(if ocr::models_ready(model) {
+            t("reading-photo")
+        } else {
+            t_with(
+                "downloading-models",
+                &[("mb", model.megabytes().to_string())],
+            )
+        });
+        Task::perform(
+            blocking(move || ocr::read_text(&source, model)),
+            move |text| Message::PhotoRead { note, text },
+        )
+    }
+
+    #[cfg(feature = "ocr")]
+    fn download_model(&mut self) -> Task<Message> {
+        if self.downloading {
+            return Task::none();
+        }
+        self.downloading = true;
+        let model = self.settings.ocr_model;
+        Task::perform(
+            blocking(move || ocr::download(model)),
+            Message::ModelDownloaded,
+        )
+    }
+
+    #[cfg(feature = "ocr")]
+    fn delete_model(&mut self) {
+        self.notice = Some(match ocr::delete(self.settings.ocr_model) {
+            Ok(()) => t("model-deleted"),
+            Err(error) => format!("{}: {error}", t("error")),
+        });
+    }
+
+    // Without the `ocr` feature there is nothing to read photos with.
+    #[cfg(not(feature = "ocr"))]
+    fn read_photo(&mut self, _source: PathBuf) -> Task<Message> {
+        Task::none()
+    }
+
+    #[cfg(not(feature = "ocr"))]
+    fn start_reading(&mut self, _source: PathBuf) -> Task<Message> {
+        Task::none()
+    }
+
+    #[cfg(not(feature = "ocr"))]
+    fn download_model(&mut self) -> Task<Message> {
+        Task::none()
+    }
+
+    #[cfg(not(feature = "ocr"))]
+    fn delete_model(&mut self) {}
+}
+
+/// Draws the visual view: the Markdown, with the note's photos in place.
+struct NoteViewer<'a> {
+    photos: &'a HashMap<String, image::Handle>,
+}
+
+impl<'a> markdown::Viewer<'a, Message> for NoteViewer<'a> {
+    fn on_link_click(url: markdown::Uri) -> Message {
+        Message::LinkClicked(url)
+    }
+
+    fn image(
+        &self,
+        _settings: markdown::Settings,
+        url: &'a markdown::Uri,
+        _title: &'a str,
+        _alt: &markdown::Text,
+    ) -> Element<'a, Message> {
+        match self.photos.get(url) {
+            Some(photo) => image(photo.clone()).into(),
+            None => text(t("loading-photo")).size(13).into(),
+        }
+    }
+}
+
+/// "Small", "Medium"... for messages.
+fn model_title(model: OcrModel) -> String {
+    let name = model.name();
+    format!("{}{}", name[..1].to_uppercase(), &name[1..])
+}
+
+/// Ctrl+B, Ctrl+I and Ctrl+E (code) in the Markdown text view; every other
+/// key works as usual.
+fn shortcuts(press: KeyPress) -> Option<Binding<Message>> {
+    if press.modifiers.command()
+        && let keyboard::Key::Character(c) = press.key.as_ref()
+    {
+        let tool = match c.to_lowercase().as_str() {
+            "b" => Some(Tool::Bold),
+            "i" => Some(Tool::Italic),
+            "e" => Some(Tool::Code),
+            _ => None,
+        };
+        if let Some(tool) = tool {
+            return Some(Binding::Custom(Message::Format(tool)));
+        }
+    }
+    Binding::from_key_press(press)
+}
+
+/// Opens web links in the default browser; anything else is ignored.
+fn open_link(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    #[cfg(windows)]
+    let opener = "explorer";
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let opener = "xdg-open";
+    let _ = std::process::Command::new(opener).arg(url).spawn();
 }
 
 fn small_button<'a>(label: String, message: Option<Message>) -> Element<'a, Message> {
@@ -851,6 +1311,20 @@ fn small_button<'a>(label: String, message: Option<Message>) -> Element<'a, Mess
         .style(button::secondary)
         .on_press_maybe(message)
         .into()
+}
+
+fn tool_button<'a>(label: &'a str, font: Font, tool: Tool, hint: String) -> Element<'a, Message> {
+    tooltip(
+        button(text(label).font(font).size(14))
+            .style(button::secondary)
+            .padding([4, 10])
+            .on_press(Message::Format(tool)),
+        container(text(hint).size(12))
+            .padding(6)
+            .style(container::rounded_box),
+        tooltip::Position::Bottom,
+    )
+    .into()
 }
 
 fn form_buttons<'a>(label: String, submit: Option<Message>) -> Element<'a, Message> {
@@ -885,14 +1359,7 @@ async fn pick_photo(filter_name: String) -> Option<PathBuf> {
         .map(|file| file.path().to_path_buf())
 }
 
-/// Runs the OCR on a worker thread so the window stays responsive.
-async fn read_text(photo: PathBuf) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || ocr::read_text(&photo))
-        .await
-        .map_err(|error| error.to_string())?
-}
-
-/// Runs slow work (scrypt takes about a second) off the UI thread.
+/// Runs slow work (scrypt, OCR, decoding photos) off the UI thread.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(work)
         .await
@@ -900,287 +1367,4 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_folder(name: &str) -> PathBuf {
-        let folder =
-            std::env::temp_dir().join(format!("notes-app-test-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        folder
-    }
-
-    fn type_text(app: &mut App, text: &str) {
-        for c in text.chars() {
-            let edit = if c == '\n' {
-                Edit::Enter
-            } else {
-                Edit::Insert(c)
-            };
-            let _ = app.update(Message::Edit(Action::Edit(edit)));
-        }
-    }
-
-    /// Fails if any file under `folder`, or any file name, contains one of
-    /// `secrets`.
-    fn assert_nothing_in_plain_sight(folder: &Path, secrets: &[&str]) {
-        for entry in std::fs::read_dir(folder).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                assert_nothing_in_plain_sight(&path, secrets);
-                continue;
-            }
-            let bytes = std::fs::read(&path).unwrap();
-            let name = path.file_name().unwrap().to_string_lossy();
-            for secret in secrets {
-                assert!(
-                    !name.contains(secret),
-                    "{secret:?} in the name {}",
-                    path.display()
-                );
-                assert!(
-                    !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
-                    "{secret:?} readable in {}",
-                    path.display()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn autosave_waits_for_a_pause_then_writes() {
-        i18n::init();
-        let folder = test_folder("autosave");
-        let mut app = App::with_folder(folder.clone());
-        let _ = app.update(Message::NewNote);
-        type_text(&mut app, "# Hello");
-        let path = app.notes[0].path.clone();
-        let on_disk = || std::fs::read_to_string(&path).unwrap();
-
-        let _ = app.update(Message::AutosaveTick);
-        assert_eq!(on_disk(), "", "saved before typing paused");
-
-        std::thread::sleep(AUTOSAVE_DELAY);
-        let _ = app.update(Message::AutosaveTick);
-        assert_eq!(on_disk(), "# Hello");
-        assert_eq!(app.notes[0].title.as_deref(), Some("Hello"));
-
-        std::fs::remove_dir_all(&folder).unwrap();
-    }
-
-    #[test]
-    fn photo_is_copied_and_linked_then_its_text_added() {
-        i18n::init();
-        let folder = test_folder("photo");
-        let mut app = App::with_folder(folder.clone());
-        let _ = app.update(Message::NewNote);
-        type_text(&mut app, "# Receipts");
-        let note = app.notes[0].path.clone();
-        let source = folder.join("My Photo (1).JPG");
-        std::fs::write(&source, b"not really a photo").unwrap();
-
-        let _ = app.update(Message::PhotoPicked(Some(source)));
-        assert!(folder.join("photos").join("My-Photo--1-.jpg").exists());
-        assert!(app.reading_photo);
-
-        let text = Ok("Totale 12,50".to_owned());
-        let _ = app.update(Message::PhotoRead { note, text });
-        assert_eq!(
-            app.content.text(),
-            "# Receipts\n\n![](photos/My-Photo--1-.jpg)\n\nTotale 12,50\n"
-        );
-        assert_eq!(app.notes[0].title.as_deref(), Some("Receipts"));
-        assert!(!app.reading_photo);
-
-        std::fs::remove_dir_all(&folder).unwrap();
-    }
-
-    /// Clicks the text `label` on the screen and handles what that sends.
-    fn click(app: &mut App, label: &str) {
-        let messages: Vec<Message> = {
-            let mut ui = iced_test::simulator(app.view());
-            ui.click(label)
-                .unwrap_or_else(|error| panic!("can't click {label:?}: {error}"));
-            ui.into_messages().collect()
-        };
-        apply(app, messages);
-    }
-
-    /// Clicks a text field, types in it (and presses Enter if asked).
-    fn type_in(app: &mut App, field: &'static str, text: &str, then_enter: bool) {
-        let messages: Vec<Message> = {
-            let mut ui = iced_test::simulator(app.view());
-            ui.click(iced::widget::Id::from(field))
-                .unwrap_or_else(|error| panic!("no field {field:?}: {error}"));
-            let _ = ui.typewrite(text);
-            if then_enter {
-                let _ = ui.tap_key(iced::keyboard::key::Named::Enter);
-            }
-            ui.into_messages().collect()
-        };
-        apply(app, messages);
-    }
-
-    fn apply(app: &mut App, messages: Vec<Message>) {
-        for message in messages {
-            let _ = app.update(message);
-        }
-    }
-
-    /// With `NOTES_SNAPSHOTS` set to a folder, saves a picture of the screen.
-    fn snapshot(app: &App, name: &str) {
-        if let Some(folder) = std::env::var_os("NOTES_SNAPSHOTS") {
-            let mut ui = iced_test::simulator(app.view());
-            let picture = ui.snapshot(&Theme::CatppuccinMocha).unwrap();
-            let _ = std::fs::remove_file(PathBuf::from(&folder).join(format!("{name}.png")));
-            picture
-                .matches_image(PathBuf::from(folder).join(name))
-                .unwrap();
-        }
-    }
-
-    /// Clicks and types through the real lock screens with iced's headless
-    /// simulator. Only the slow scrypt step is run directly.
-    #[test]
-    fn lock_screens_work_when_clicked() {
-        i18n::init();
-        let folder = test_folder("ui");
-        let mut app = App::with_folder(folder.clone());
-        let _ = app.update(Message::NewNote);
-        type_text(&mut app, "# Diary\nDear diary");
-        snapshot(&app, "1-note");
-
-        click(&mut app, &t("lock-note"));
-        assert!(matches!(app.modal, Modal::NewPassword { .. }));
-        type_in(&mut app, PASSWORD_FIELD, "password 123", false);
-        type_in(&mut app, REPEAT_FIELD, "password 123", false);
-        snapshot(&app, "2-new-password");
-        click(&mut app, &t("save-password"));
-        let Modal::NewPassword { first, busy, .. } = &app.modal else {
-            panic!("the password screen closed too early");
-        };
-        assert!(*busy && first == "password 123");
-        let created = crypto::create_key(&folder, first);
-        let _ = app.update(Message::KeyCreated(created));
-        snapshot(&app, "3-recovery-code");
-
-        click(&mut app, &t("recovery-done"));
-        assert!(app.notes[0].locked());
-        snapshot(&app, "4-note-locked");
-
-        click(&mut app, &t("lock-now"));
-        assert!(app.key.is_none() && app.current.is_none());
-        click(&mut app, &format!("🔒 {}", t("locked-note")));
-        assert!(matches!(app.modal, Modal::Unlock { .. }));
-        type_in(&mut app, PASSWORD_FIELD, "password 123", true);
-        snapshot(&app, "5-unlock");
-        let Modal::Unlock { input, busy, .. } = &app.modal else {
-            panic!("the unlock screen closed too early");
-        };
-        assert!(*busy && input == "password 123");
-        let unlocked = crypto::unlock(&folder, input);
-        let _ = app.update(Message::Unlocked(unlocked));
-        assert!(app.content.text().contains("Dear diary"));
-        snapshot(&app, "6-unlocked");
-
-        std::fs::remove_dir_all(&folder).unwrap();
-    }
-
-    /// The whole lock story: first password, recovery code, locking a note
-    /// with a photo, autosave, locking the session, unlocking with the
-    /// password, forgetting it, and removing the lock again. The slow
-    /// background steps (scrypt) are run directly, as the tasks would.
-    #[test]
-    fn locked_note_leaves_nothing_in_plain_sight() {
-        i18n::init();
-        let folder = test_folder("lock");
-        let secrets = [
-            "Bank PINs",
-            "4821",
-            "9944",
-            "PHOTO-BYTES-7730",
-            "OCR-WORDS-5512",
-        ];
-        let mut app = App::with_folder(folder.clone());
-        let _ = app.update(Message::NewNote);
-        type_text(&mut app, "# Bank PINs\nsecret 4821");
-        let source = std::env::temp_dir().join(format!("card-{}.jpg", std::process::id()));
-        std::fs::write(&source, b"PHOTO-BYTES-7730").unwrap();
-        let _ = app.update(Message::PhotoPicked(Some(source.clone())));
-        let note = app.notes[0].path.clone();
-        let text = Ok("OCR-WORDS-5512".to_owned());
-        let _ = app.update(Message::PhotoRead { note, text });
-        std::fs::remove_file(&source).unwrap();
-
-        // First lock: no password yet, so the app asks for one.
-        let _ = app.update(Message::ToggleLock);
-        assert!(matches!(app.modal, Modal::NewPassword { .. }));
-        let _ = app.update(Message::FirstPasswordInput("short".into()));
-        let _ = app.update(Message::SecondPasswordInput("short".into()));
-        let _ = app.update(Message::SubmitNewPassword);
-        assert!(matches!(
-            &app.modal,
-            Modal::NewPassword { error: Some(_), .. }
-        ));
-        let (key, code) = crypto::create_key(&folder, "password 123").unwrap();
-        let _ = app.update(Message::KeyCreated(Ok((key, code.clone()))));
-        assert!(matches!(app.modal, Modal::RecoveryCode(_)));
-        let _ = app.update(Message::RecoveryNoted);
-        assert!(
-            app.notes[0].locked(),
-            "the note wasn't locked after the setup"
-        );
-        assert_nothing_in_plain_sight(&folder, &secrets);
-
-        // Typing in it: autosave writes only encrypted bytes.
-        type_text(&mut app, "\nmore 9944");
-        std::thread::sleep(AUTOSAVE_DELAY);
-        let _ = app.update(Message::AutosaveTick);
-        assert!(!app.dirty);
-        assert_nothing_in_plain_sight(&folder, &secrets);
-
-        // Locking the session closes the note and hides its title.
-        let _ = app.update(Message::LockSession);
-        assert!(app.current.is_none() && app.key.is_none());
-        assert_eq!(app.notes[0].title, None);
-
-        // Clicking it asks for the password, then opens it.
-        let _ = app.update(Message::Select(0));
-        assert!(matches!(app.modal, Modal::Unlock { .. }));
-        let _ = app.update(Message::Unlocked(crypto::unlock(&folder, "wrong password")));
-        assert!(matches!(&app.modal, Modal::Unlock { error: Some(_), .. }));
-        let _ = app.update(Message::Unlocked(crypto::unlock(&folder, "password 123")));
-        assert_eq!(app.current, Some(0));
-        assert_eq!(app.notes[0].title.as_deref(), Some("Bank PINs"));
-        assert!(app.content.text().contains("more 9944"));
-
-        // Password forgotten: the recovery code opens it and asks for a new one.
-        let _ = app.update(Message::LockSession);
-        let _ = app.update(Message::Select(0));
-        let _ = app.update(Message::Unlocked(crypto::unlock(&folder, &code)));
-        assert!(matches!(
-            app.modal,
-            Modal::NewPassword {
-                reason: NewPassword::AfterRecovery,
-                ..
-            }
-        ));
-        let key = app.key.clone().unwrap();
-        let saved = crypto::set_password(&folder, &key, "new password 456");
-        let _ = app.update(Message::PasswordSaved(saved));
-        assert!(matches!(app.modal, Modal::None));
-        assert!(crypto::unlock(&folder, "new password 456").is_ok());
-
-        // Removing the lock gives back the plain note and photo.
-        let _ = app.update(Message::ToggleLock);
-        assert!(!app.notes[0].locked());
-        assert_eq!(app.notes[0].path.file_name().unwrap(), "Bank PINs.md");
-        let plain = std::fs::read_to_string(&app.notes[0].path).unwrap();
-        assert!(plain.contains("secret 4821") && plain.contains("more 9944"));
-        assert!(plain.contains("OCR-WORDS-5512"));
-        let photo = folder.join(&storage::photo_links(&plain)[0]);
-        assert_eq!(std::fs::read(photo).unwrap(), b"PHOTO-BYTES-7730");
-
-        std::fs::remove_dir_all(&folder).unwrap();
-    }
-}
+mod tests;

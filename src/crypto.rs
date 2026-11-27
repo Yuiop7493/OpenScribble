@@ -190,14 +190,35 @@ pub fn random_name() -> Result<String, String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Locks a plain note and the photos it links. The new files are written
-/// before the plain ones are removed, so a crash never loses anything.
-/// Returns the locked note's path and its text with the new photo links.
+/// Where an encrypted photo goes: `photos/<stem>.<ext>.age`, or a random
+/// name when names are hidden. Returns the path and the link.
+fn locked_photo_path(
+    folder: &Path,
+    stem: &str,
+    ext: &str,
+    hide_names: bool,
+) -> Result<(PathBuf, String), String> {
+    let stem = if hide_names {
+        random_name()?
+    } else {
+        stem.to_owned()
+    };
+    storage::unused_photo_path(folder, &stem, &format!("{ext}.age"))
+        .map_err(|error| error.to_string())
+}
+
+/// Locks a plain note and the photos it links. The note is named
+/// `<base_name>.md.age` (`.txt.age`), or gets a random name if
+/// `hide_names`. The new files are written before the plain ones are
+/// removed, so a crash never loses anything. Returns the locked note's path
+/// and its text with the new photo links.
 pub fn lock_note(
     folder: &Path,
     path: &Path,
     text: &str,
     key: &MasterKey,
+    hide_names: bool,
+    base_name: &str,
 ) -> Result<(PathBuf, String), String> {
     let mut text = text.to_owned();
     let mut plain_photos = Vec::new();
@@ -207,17 +228,21 @@ pub fn lock_note(
             continue;
         }
         let bytes = fs::read(&photo).map_err(|error| error.to_string())?;
-        let ext = Path::new(&link)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("bin");
-        let new_link = format!("photos/{}.{ext}.age", random_name()?);
-        storage::write_atomic(&folder.join(&new_link), &key.encrypt(&bytes)?)
+        let link_path = Path::new(&link);
+        let stem = link_path.file_stem().unwrap_or_default().to_string_lossy();
+        let ext = link_path.extension().unwrap_or_default().to_string_lossy();
+        let (locked_photo, new_link) = locked_photo_path(folder, &stem, &ext, hide_names)?;
+        storage::write_atomic(&locked_photo, &key.encrypt(&bytes)?)
             .map_err(|error| error.to_string())?;
         text = text.replace(&format!("]({link})"), &format!("]({new_link})"));
         plain_photos.push(photo);
     }
-    let locked = folder.join(format!("{}.md.age", random_name()?));
+    let suffix = format!("{}.age", storage::kind(path).extension());
+    let locked = if hide_names {
+        folder.join(format!("{}.{suffix}", random_name()?))
+    } else {
+        storage::unused_name(folder, base_name, &suffix, " ")
+    };
     storage::write_atomic(&locked, &key.encrypt(text.as_bytes())?)
         .map_err(|error| error.to_string())?;
     fs::remove_file(path).map_err(|error| error.to_string())?;
@@ -227,17 +252,21 @@ pub fn lock_note(
     Ok((locked, text))
 }
 
-/// Stores a photo for a locked note, encrypted (`photos/<random>.jpg.age`).
-/// Returns the link to put in the note.
-pub fn import_photo(folder: &Path, source: &Path, key: &MasterKey) -> Result<String, String> {
+/// Stores a photo for a locked note, encrypted. Returns the link to put in
+/// the note.
+pub fn import_photo(
+    folder: &Path,
+    source: &Path,
+    key: &MasterKey,
+    hide_names: bool,
+) -> Result<String, String> {
     let bytes = fs::read(source).map_err(|error| error.to_string())?;
-    let link = format!(
-        "photos/{}.{}.age",
-        random_name()?,
-        storage::photo_extension(source)
-    );
-    let path = folder.join(&link);
-    fs::create_dir_all(folder.join("photos")).map_err(|error| error.to_string())?;
+    let (path, link) = locked_photo_path(
+        folder,
+        &storage::photo_stem(source),
+        &storage::photo_extension(source),
+        hide_names,
+    )?;
     storage::write_atomic(&path, &key.encrypt(&bytes)?).map_err(|error| error.to_string())?;
     Ok(link)
 }
@@ -251,7 +280,8 @@ pub fn append(path: &Path, snippet: &str, key: &MasterKey) -> Result<(), String>
 }
 
 /// Turns a locked note and its photos back into plain files; the note is
-/// saved as `<base_name>.md`. Returns the plain note's path and text.
+/// saved as `<base_name>.md` (`.txt`). Returns the plain note's path and
+/// text.
 pub fn unlock_note(
     folder: &Path,
     path: &Path,
@@ -270,17 +300,24 @@ pub fn unlock_note(
             continue;
         }
         let bytes = key.decrypt(&fs::read(&photo).map_err(|error| error.to_string())?)?;
-        let ext = Path::new(plain_name)
+        let plain_path = Path::new(plain_name);
+        let ext = plain_path
             .extension()
             .and_then(|ext| ext.to_str())
             .unwrap_or("jpg");
+        let stem = plain_path.file_stem().unwrap_or_default().to_string_lossy();
+        let stem = if storage::is_random_name(&stem) {
+            "photo".into()
+        } else {
+            stem
+        };
         let (copy, new_link) =
-            storage::unused_photo_path(folder, "photo", ext).map_err(|error| error.to_string())?;
+            storage::unused_photo_path(folder, &stem, ext).map_err(|error| error.to_string())?;
         storage::write_atomic(&copy, &bytes).map_err(|error| error.to_string())?;
         text = text.replace(&format!("]({link})"), &format!("]({new_link})"));
         locked_photos.push(photo);
     }
-    let plain = storage::new_note_path(folder, base_name);
+    let plain = storage::new_note_path(folder, base_name, storage::kind(path));
     storage::write_atomic(&plain, text.as_bytes()).map_err(|error| error.to_string())?;
     fs::remove_file(path).map_err(|error| error.to_string())?;
     for photo in locked_photos {

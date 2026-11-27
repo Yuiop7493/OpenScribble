@@ -6,6 +6,13 @@ repository = "https://github.com/Yuiop7493/OpenScribble"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["ocr"]
+# Reading the text in photos (PaddleOCR through ONNX Runtime). Build without
+# it with `cargo build --release --no-default-features`: a smaller app that
+# needs no ONNX Runtime.
+ocr = ["dep:oar-ocr", "dep:ort"]
+
 [dependencies]
 age = "0.12"
 dirs = "7.0.0"
@@ -21,12 +28,14 @@ iced = { version = "0.14.0", default-features = false, features = [
     "linux-theme-detection",
     "x11",
     "wayland",
-    "highlighter",
+    "advanced",
+    "image-without-codecs",
+    "markdown",
     "tokio",
 ] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "tiff"] }
-oar-ocr = { version = "0.11", default-features = false, features = ["auto-download", "simd"] }
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
+oar-ocr = { version = "0.11", default-features = false, features = ["auto-download", "simd"], optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"], optional = true }
 rfd = "0.18"
 sys-locale = "0.3.2"
 tokio = { version = "1", features = ["rt"] }

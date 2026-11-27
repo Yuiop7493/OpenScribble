@@ -3,23 +3,42 @@
 A fantastic notes app with cool features like OCR support, encryption,
 markdown and photos.
 
-Local-first: notes are plain Markdown files in a folder you can open with
-anything. The interface is drawn by [iced](https://iced.rs) (no Electron, no
-web view). Windows and Linux. Free software under the GNU GPL 3.0 or later.
+Local-first: notes are plain files in a folder you can open with anything.
+The interface is drawn by [iced](https://iced.rs) (no Electron, no web view).
+Windows and Linux. Free software under the GNU GPL 3.0 or later.
 
-## Run
+## What it does
 
-    cargo run --release              # notes go in Documents/OpenScribble
-    cargo run --release -- D:\notes  # or in any folder you pick
+- **Markdown notes made easy.** The buttons (or Ctrl+B, Ctrl+I, Ctrl+E) write
+  the Markdown for you: no need to type asterisks. While you type, bold looks
+  bold, titles stand out and the Markdown signs fade. "Preview" switches to
+  the finished page, photos included, and "Edit" switches back.
+- **Plain text notes** (`.txt`) for when Markdown isn't wanted.
+- **Photos in the middle of the text.** For each photo you choose: put the
+  photo in the note, or turn it into text (OCR).
+- **Locked notes**: encrypted with a password, with a recovery code.
+- Autosave, English and Italian interface.
 
-## Text in photos
+## Build and run
 
-"Add photo" copies the photo into the notes folder (`photos/`), links it in
-the note and adds the text found in it. The text is read on your computer by
-PaddleOCR PP-OCRv6 models (Latin alphabets, Greek, Chinese, Japanese) through
-[oar-ocr](https://github.com/GreatV/oar-ocr); nothing is uploaded. The models
-(about 30 MB) download the first time, into `%APPDATA%\openscribble\models`
-or `~/.local/share/openscribble/models`.
+Install [Rust](https://rustup.rs), then:
+
+    cargo run --release                          # notes go in Documents/OpenScribble
+    cargo run --release -- D:\notes              # or in any folder you pick
+    cargo build --release --no-default-features  # the version without OCR
+
+The version without OCR is smaller (about 16 MB instead of 36) and needs no
+ONNX Runtime; everything else works the same.
+
+## Reading text in photos (OCR)
+
+The text is read on your computer by PaddleOCR PP-OCRv6 models (Latin
+alphabets, Greek, Chinese, Japanese) through
+[oar-ocr](https://github.com/GreatV/oar-ocr); photos are never uploaded. The
+first time, the app asks before downloading the model, once, into
+`%APPDATA%\openscribble\models` or `~/.local/share/openscribble/models`.
+In Settings you choose the model (Tiny about 6 MB and fastest, Small about
+30 MB, Medium about 132 MB and most accurate) and can delete it again.
 
 It needs ONNX Runtime next to the program (tested with 1.32):
 `onnxruntime.dll` on Windows, from the
@@ -34,9 +53,10 @@ The first time, the app asks for a password (at least 8 characters) and shows
 a recovery code once: write it down, it is the only way back if the password
 is forgotten. The password is typed once per session; "Lock now" forgets it.
 
-- A locked note gets a random file name (`<random>.md.age`), and so do its
-  photos (`photos/<random>.jpg.age`): titles and photos are not readable on
-  disk.
+- A locked note can't be opened without the password or the recovery code.
+- File names stay readable by default (`Diary.md.age`, `photos/card.jpg.age`):
+  only the content is encrypted. In Settings you can hide the names instead:
+  notes locked from then on get random names.
 - One master key seals all locked notes. It is kept in `.openscribble/`
   inside the notes folder, encrypted twice: with the password (`key.age`) and
   with the recovery code (`recovery.age`). Changing the password rewrites
@@ -49,21 +69,23 @@ is forgotten. The password is typed once per session; "Lock now" forgets it.
   writing in them. The photo you pick stays where it was; only the copy in
   the notes folder is encrypted.
 
-## Languages
+## Settings and languages
 
-The app follows the system language (English and Italian so far); force one
-with `NOTES_LANG=en`. The text lives in `locales/<language>/main.ftl`
+Settings are kept in `%APPDATA%\openscribble\settings.txt` (`~/.config/openscribble/`
+on Linux). The app follows the system language (English and Italian so far);
+force one with `NOTES_LANG=en`. The text lives in `locales/<language>/main.ftl`
 ([Fluent](https://projectfluent.org)): to add a language, copy the English
 file, translate it and add it to `LOCALES` in `src/i18n.rs`.
 
 ## Tests
 
     cargo test --release
+    cargo test --release --no-default-features
 
 The OCR test is skipped by default because it needs ONNX Runtime and the
 models: point `ORT_DYLIB_PATH` at the library and run
 `cargo test --release -- --ignored`. `NOTES_SNAPSHOTS=<folder>` also saves
-pictures of the lock screens, drawn by iced's headless simulator.
+pictures of the screens, drawn by iced's headless simulator.
 
 ## License
 
