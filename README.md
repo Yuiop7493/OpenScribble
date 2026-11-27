@@ -42,6 +42,9 @@ the two:
     OPENSCRIBBLE_GIT=file://$HOME/OpenScribble makepkg -s   # or from a local checkout
     sudo pacman -U openscribble-0.1.0-1-x86_64.pkg.tar.zst  # or openscribble-noocr-…
 
+While the GitHub repository is private, use the SSH address instead:
+`OPENSCRIBBLE_GIT=ssh://git@github.com/Yuiop7493/OpenScribble.git makepkg -s`.
+
 The app then appears in the application menu. It runs on Wayland and on
 X11; "Add photo" uses the desktop's file picker (`xdg-desktop-portal`).
 
