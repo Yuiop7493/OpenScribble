@@ -70,3 +70,4 @@ model-deleted = Modello eliminato
 lock-section = Note bloccate
 hide-names = Nascondi i nomi dei file bloccati
 hide-names-hint = Se spento, il nome del file resta leggibile e viene cifrato solo il contenuto. Vale per le note che blocchi da ora in poi.
+ocr-not-included = Hai installato la versione senza le funzioni OCR.

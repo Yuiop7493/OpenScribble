@@ -353,6 +353,20 @@ fn hidden_names_leave_nothing_in_plain_sight() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// The version without OCR says so in the settings.
+#[cfg(not(feature = "ocr"))]
+#[test]
+fn settings_say_when_ocr_is_not_included() {
+    i18n::init();
+    let folder = test_folder("noocr");
+    let mut app = App::with_folder(folder.clone());
+    click(&mut app, &t("settings"));
+    snapshot(&app, "10-settings-noocr");
+    let mut ui = iced_test::simulator(app.view());
+    assert!(ui.find(t("ocr-not-included")).is_ok(), "no notice");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// Clicks and types through the real lock screens with iced's headless
 /// simulator.
 #[test]

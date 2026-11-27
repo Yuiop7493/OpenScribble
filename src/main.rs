@@ -894,8 +894,17 @@ impl App {
     }
 
     fn settings_form(&self) -> iced::widget::Column<'_, Message> {
-        #[allow(unused_mut)]
         let mut form = column![text(t("settings")).size(20)];
+        #[cfg(not(feature = "ocr"))]
+        {
+            form = form.push(
+                column![
+                    text(t("ocr-section")).size(16),
+                    text(t("ocr-not-included")).size(13),
+                ]
+                .spacing(8),
+            );
+        }
         #[cfg(feature = "ocr")]
         {
             let chosen = self.settings.ocr_model;

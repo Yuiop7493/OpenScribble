@@ -70,3 +70,4 @@ model-deleted = Model deleted
 lock-section = Locked notes
 hide-names = Hide the names of locked files
 hide-names-hint = When off, the file name stays readable and only the content is encrypted. Applies to the notes you lock from now on.
+ocr-not-included = You installed the version without OCR features.
