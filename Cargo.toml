@@ -1,5 +1,8 @@
 [package]
-name = "notes-app"
+name = "openscribble"
+description = "A local-first notes app with Markdown, photos, OCR and locked notes"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Yuiop7493/OpenScribble"
 version = "0.1.0"
 edition = "2024"
 

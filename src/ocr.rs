@@ -28,7 +28,7 @@ static RUNTIME_LOADED: AtomicBool = AtomicBool::new(false);
 pub fn models_dir() -> PathBuf {
     dirs::data_dir()
         .unwrap_or_default()
-        .join("notes-app")
+        .join("openscribble")
         .join("models")
 }
 

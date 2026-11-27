@@ -1,4 +1,4 @@
-app-title = Notes
+app-title = OpenScribble
 new-note = New note
 untitled = Untitled
 placeholder = Start writing…

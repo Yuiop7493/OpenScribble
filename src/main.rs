@@ -1,4 +1,4 @@
-//! A local-first notes app: plain Markdown files in one folder, a native UI
+//! OpenScribble: a local-first notes app. Plain Markdown files in one folder, a native UI
 //! (iced, no web view), autosave, text recognition in photos that runs on
 //! this computer, and notes you can lock with a password. Google Drive comes
 //! later.

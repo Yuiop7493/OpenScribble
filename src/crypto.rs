@@ -2,7 +2,7 @@
 //! also be opened with the official `age` tool.
 //!
 //! One master key (an age X25519 identity) seals every locked note and its
-//! photos. It is stored twice in `<notes>/.notes-app/`, each copy encrypted
+//! photos. It is stored twice in `<notes>/.openscribble/`, each copy encrypted
 //! with scrypt: `key.age` with the user's password and `recovery.age` with a
 //! recovery code that is shown once. The password is typed once per session,
 //! saving stays instant, and changing the password rewrites only `key.age`.
@@ -53,7 +53,7 @@ pub enum UnlockError {
 }
 
 fn key_dir(folder: &Path) -> PathBuf {
-    folder.join(".notes-app")
+    folder.join(".openscribble")
 }
 
 fn key_file(folder: &Path) -> PathBuf {
@@ -107,7 +107,7 @@ pub fn set_password(folder: &Path, key: &MasterKey, password: &str) -> Result<()
 /// identity file, so `age -d -i key.age note.md.age` works too.
 fn write_wrapped(path: &Path, identity: &x25519::Identity, secret: &str) -> Result<(), String> {
     let contents = SecretString::from(format!(
-        "# notes-app master key\n{}\n",
+        "# OpenScribble master key\n{}\n",
         identity.to_string().expose_secret()
     ));
     let recipient = age::scrypt::Recipient::new(SecretString::from(secret.to_owned()));

@@ -7,12 +7,12 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// `Documents/Notes`, or `~/Notes` if the system has no Documents folder.
+/// `Documents/OpenScribble`, or `~/OpenScribble` if the system has no Documents folder.
 pub fn default_folder() -> PathBuf {
     dirs::document_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_default()
-        .join("Notes")
+        .join("OpenScribble")
 }
 
 /// True for a locked note's file (`<random>.md.age`).
