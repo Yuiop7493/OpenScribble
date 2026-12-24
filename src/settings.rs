@@ -1,9 +1,9 @@
 //! The user's settings, in a small text file (`settings.txt` in the app's
-//! config folder), one `name = value` per line.
+//! folder, see `paths`), one `name = value` per line.
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Which PP-OCRv6 models read the text in photos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,7 +12,7 @@ pub enum OcrModel {
     Tiny,
     /// The default, about 30 MB.
     Small,
-    /// Most accurate and slowest, about 132 MB.
+    /// Most accurate but slowest, about 132 MB.
     Medium,
 }
 
@@ -40,26 +40,21 @@ impl OcrModel {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub ocr_model: OcrModel,
-    /// Locked notes and their photos get random file names. Off by default:
-    /// names stay readable and only the content is encrypted.
-    pub hide_locked_names: bool,
+    /// E.g. `it-IT`; `None` until one is chosen: then it's the system's.
+    pub language: Option<String>,
+    /// The name of the font of plain notes; `None` for the app's. iced wants
+    /// it to last as long as the program.
+    pub font: Option<&'static str>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             ocr_model: OcrModel::Small,
-            hide_locked_names: false,
+            language: None,
+            font: None,
         }
     }
-}
-
-/// `<config dir>/openscribble/settings.txt`.
-pub fn default_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_default()
-        .join("openscribble")
-        .join("settings.txt")
 }
 
 /// The settings saved at `path`; defaults for anything missing.
@@ -72,13 +67,14 @@ pub fn load(path: &Path) -> Settings {
         let Some((name, value)) = line.split_once('=') else {
             continue;
         };
-        match (name.trim(), value.trim()) {
-            ("ocr_model", value) => {
-                if let Some(model) = OcrModel::ALL.into_iter().find(|m| m.name() == value) {
-                    settings.ocr_model = model;
-                }
+        let value = value.trim();
+        match name.trim() {
+            "ocr_model" => {
+                let model = OcrModel::ALL.into_iter().find(|m| m.name() == value);
+                settings.ocr_model = model.unwrap_or(settings.ocr_model);
             }
-            ("hide_locked_names", value) => settings.hide_locked_names = value == "true",
+            "language" => settings.language = Some(value.to_owned()),
+            "font" => settings.font = Some(value.to_owned().leak()),
             _ => {}
         }
     }
@@ -89,11 +85,13 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
-    let text = format!(
-        "ocr_model = {}\nhide_locked_names = {}\n",
-        settings.ocr_model.name(),
-        settings.hide_locked_names
-    );
+    let mut text = format!("ocr_model = {}\n", settings.ocr_model.name());
+    if let Some(language) = &settings.language {
+        text.push_str(&format!("language = {language}\n"));
+    }
+    if let Some(font) = settings.font {
+        text.push_str(&format!("font = {font}\n"));
+    }
     crate::storage::write_atomic(path, text.as_bytes())
 }
 
@@ -110,7 +108,8 @@ mod tests {
 
         let chosen = Settings {
             ocr_model: OcrModel::Medium,
-            hide_locked_names: true,
+            language: Some("it-IT".to_owned()),
+            font: Some("Comic Sans MS"),
         };
         save(&path, &chosen).unwrap();
         assert_eq!(load(&path), chosen);

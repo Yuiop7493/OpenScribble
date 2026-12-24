@@ -11,29 +11,37 @@
 
 pkgbase=openscribble
 pkgname=('openscribble' 'openscribble-noocr')
-pkgver=0.1.1
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="Local-first notes app with Markdown, photos, text recognition and locked notes"
 arch=('x86_64')
 url="https://github.com/Yuiop7493/OpenScribble"
-license=('GPL-3.0-or-later')
-# winit opens these at run time (Wayland, or X11), so namcap can't see them.
+# The app, and what is built into it: Inter (OFL), Lucide's icons (ISC, MIT),
+# cosmic-text (MIT).
+license=('GPL-3.0-or-later' 'OFL-1.1' 'ISC' 'MIT')
+# Most of these are opened at run time (the libraries for Wayland or X11 and
+# for D-Bus, the file dialogs, xdg-open), so namcap can't see them.
 depends=(
-  'gcc-libs'
+  'dbus'
   'glibc'
   'hicolor-icon-theme'
+  'libgcc'
   'libx11'
   'libxcursor'
   'libxi'
   'libxkbcommon'
   'libxkbcommon-x11'
-  'libxrandr'
   'ttf-font'
   'wayland'
+  'xdg-desktop-portal'
+  'xdg-utils'
 )
 makedepends=('cargo' 'git')
 checkdepends=('ttf-dejavu')
-optdepends=('xdg-desktop-portal: the file picker of "Add photo"')
+optdepends=(
+  'noto-fonts-cjk: Chinese and Japanese text'
+  'noto-fonts-emoji: emoji'
+)
 # !lto: makepkg's -flto turns the C code of some crates (ring, onig) into GCC
 # LTO objects that Rust's linker (lld) can't read. !debug: the release
 # profile already strips the binary, so a debug package would be empty.
@@ -69,6 +77,8 @@ _install_shared() {
   install -Dm644 packaging/openscribble.desktop -t "$pkgdir/usr/share/applications"
   install -Dm644 assets/openscribble.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
   install -Dm644 README.md -t "$pkgdir/usr/share/doc/openscribble"
+  install -Dm644 assets/fonts/LICENSE-*.txt vendor/cosmic-text/LICENSE-MIT \
+    -t "$pkgdir/usr/share/licenses/$pkgname"
 }
 
 package_openscribble() {

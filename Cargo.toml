@@ -3,7 +3,7 @@ name = "openscribble"
 description = "A local-first notes app with Markdown, photos, OCR and locked notes"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Yuiop7493/OpenScribble"
-version = "0.1.1"
+version = "1.0.0"
 edition = "2024"
 
 [features]
@@ -14,10 +14,12 @@ default = ["ocr"]
 ocr = ["dep:oar-ocr", "dep:ort"]
 
 [dependencies]
+# Only to import the notes locked by version 0.1 (see src/legacy.rs).
 age = "0.12"
+argon2 = { version = "0.5", default-features = false }
+chacha20poly1305 = "0.10"
 dirs = "7.0.0"
 fluent-bundle = "0.16.0"
-getrandom = "0.4"
 # Software rendering (tiny-skia) instead of the GPU renderer (wgpu): measured
 # on Windows 10 it needs 18-41 MB of RAM instead of 135-158 MB, and a notes
 # app doesn't need the GPU.
@@ -25,12 +27,12 @@ iced = { version = "0.14.0", default-features = false, features = [
     "tiny-skia",
     "crisp",
     "web-colors",
-    "linux-theme-detection",
     "x11",
     "wayland",
     "advanced",
     "image-without-codecs",
     "markdown",
+    "selector",
     "tokio",
 ] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "tiff"] }
@@ -41,8 +43,24 @@ sys-locale = "0.3.2"
 tokio = { version = "1", features = ["rt"] }
 unic-langid = "0.9.6"
 
+# Only for src/shutdown.rs.
+[target.'cfg(unix)'.dependencies]
+async-signal = "0.2"
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
+# The one that iced 0.14 uses, with three changes ("OpenScribble" in its
+# sources): the letters of a word can look different, a fix that came in 0.16; a
+# font without a bold or an italic gets a fake one; emoji have colours on Linux.
+[patch.crates-io]
+cosmic-text = { path = "vendor/cosmic-text" }
+
 [profile.release]
 strip = true
 
 [dev-dependencies]
 iced_test = "0.14"
+# Reads back the Markdown that the app makes; the version iced uses.
+pulldown-cmark = { version = "0.12", default-features = false }

@@ -1,0 +1,6 @@
+# Encrypted files and icons: never touch their line endings.
+*.age binary
+*.vault binary
+*.ico binary
+# cmd.exe needs Windows line endings.
+*.bat text eol=crlf
