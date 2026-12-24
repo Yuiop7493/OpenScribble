@@ -1,7 +1,7 @@
 # OpenScribble
 
 A fantastic notes app with cool features like OCR support, encryption,
-markdown and photos.
+markdown editing and photo support!
 
 Local-first: notes are plain files in a folder you can open with anything.
 The interface is drawn by [iced](https://iced.rs) (no Electron, no web view).
