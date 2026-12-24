@@ -1,10 +1,13 @@
-//! Notes are Markdown (`.md`) or plain text (`.txt`) files in one folder, so
-//! they stay readable without this app. Locked notes are the same files
-//! encrypted (`.md.age`, `.txt.age`; see `crypto`).
+//! Notes are Markdown files in one folder, so they stay readable without this
+//! app; their photos are in `photos/` next to them. The file's name tells the
+//! two parts of the app apart: `Trip.md` is for the Markdown editor,
+//! `Shopping.note.md` is a plain note. Locked notes are in an encrypted file
+//! instead (see `vault`).
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 /// `Documents/OpenScribble`, or `~/OpenScribble` if the system has no
@@ -16,18 +19,20 @@ pub fn default_folder() -> PathBuf {
         .join("OpenScribble")
 }
 
-/// Markdown (with formatting and photos) or plain text.
+/// The two parts of the app, each with its own notes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    /// Text that counts as it is typed, `**` too, with photos under it.
+    Plain,
+    /// Markdown with its formatting, and photos where the text says.
     Markdown,
-    Text,
 }
 
 impl Kind {
     pub fn extension(self) -> &'static str {
         match self {
+            Kind::Plain => "note.md",
             Kind::Markdown => "md",
-            Kind::Text => "txt",
         }
     }
 }
@@ -39,36 +44,25 @@ fn lowercase_name(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+/// `.txt` files are plain notes too: version 0.1 made some.
 pub fn kind(path: &Path) -> Kind {
     let name = lowercase_name(path);
-    if name.trim_end_matches(".age").ends_with(".txt") {
-        Kind::Text
+    if name.ends_with(".note.md") || name.ends_with(".txt") {
+        Kind::Plain
     } else {
         Kind::Markdown
     }
 }
 
-/// True for a locked note's file (`.md.age` or `.txt.age`).
-pub fn is_locked(path: &Path) -> bool {
-    let name = lowercase_name(path);
-    name.ends_with(".md.age") || name.ends_with(".txt.age")
-}
-
-/// A note's file name without `.md`, `.txt` and `.age`.
+/// A note's file name without its extension.
 pub fn display_name(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let mut end = name.len();
-    for suffix in [".age", ".md", ".txt"] {
-        if name[..end].to_ascii_lowercase().ends_with(suffix) {
-            end -= suffix.len();
-        }
-    }
+    let lower = name.to_ascii_lowercase();
+    let end = [".note.md", ".md", ".txt"]
+        .iter()
+        .find(|suffix| lower.ends_with(*suffix))
+        .map_or(name.len(), |suffix| name.len() - suffix.len());
     name[..end].to_owned()
-}
-
-/// True for the 16 hex digits given to locked files whose names are hidden.
-pub fn is_random_name(name: &str) -> bool {
-    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// All notes in `folder`, most recently changed first.
@@ -79,9 +73,7 @@ pub fn list_notes(folder: &Path) -> io::Result<Vec<PathBuf>> {
         .map(|entry| entry.path())
         .filter(|path| {
             let name = lowercase_name(path);
-            [".md", ".txt", ".md.age", ".txt.age"]
-                .iter()
-                .any(|suffix| name.ends_with(suffix))
+            name.ends_with(".md") || name.ends_with(".txt")
         })
         .map(|path| {
             let modified = fs::metadata(&path)
@@ -94,22 +86,33 @@ pub fn list_notes(folder: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(notes.into_iter().map(|(_, path)| path).collect())
 }
 
+/// The text of a note. Fails if it isn't UTF-8: shown with its odd bytes
+/// replaced, the next save would destroy them.
 pub fn read(path: &Path) -> io::Result<String> {
-    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
+    fs::read_to_string(path)
+}
+
+/// Where `write_atomic` writes before the swap.
+fn temporary(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(".{name}.tmp"))
 }
 
 /// Writes to a temporary file next to the target, then swaps it in: a crash
 /// or power cut never leaves a half-written file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("file has no name"))?;
-    let tmp = path.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path)
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let tmp = temporary(path);
+    let write = |mut file: fs::File| file.write_all(bytes).and_then(|()| file.sync_all());
+    let written = fs::File::create(&tmp)
+        .and_then(write)
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 pub fn save(path: &Path, text: &str) -> io::Result<()> {
@@ -128,7 +131,7 @@ pub fn unused_name(dir: &Path, base: &str, suffix: &str, separator: &str) -> Pat
         .expect("some file name is free")
 }
 
-/// `Untitled.md`, or `Untitled 2.md`... if taken.
+/// `Untitled.md` (`.note.md`), or `Untitled 2.md`... if taken.
 pub fn new_note_path(folder: &Path, base: &str, kind: Kind) -> PathBuf {
     unused_name(folder, base, kind.extension(), " ")
 }
@@ -151,20 +154,55 @@ pub fn file_name_for(title: &str) -> Option<String> {
         })
         .take(60)
         .collect();
-    let mut name = name.trim().trim_end_matches('.').trim_end().to_owned();
+    let words: Vec<_> = name.split_whitespace().collect();
+    let mut name = words.join(" ").trim_end_matches('.').trim_end().to_owned();
+    // `x.note.md` would be a plain note.
+    if name.to_ascii_lowercase().ends_with(".note") {
+        name.replace_range(name.len() - 5..name.len() - 4, "_");
+    }
     if RESERVED.contains(&name.to_ascii_uppercase().as_str()) {
         name.push('_');
     }
     (!name.is_empty()).then_some(name)
 }
 
-/// The note's first line of text, without Markdown heading marks (photo
-/// lines are skipped).
-pub fn title_of(text: &str) -> Option<String> {
-    text.lines()
-        .map(|line| line.trim_start_matches('#').trim())
-        .find(|line| !line.is_empty() && !line.starts_with("!["))
+/// The lines of a note that have text, without its photos; in Markdown also
+/// without its signs.
+fn text_lines(text: &str, kind: Kind) -> impl Iterator<Item = String> {
+    let (text, _) = split_photos(text, kind);
+    text.lines().filter_map(move |line| {
+        let line = line.trim();
+        let line = match kind {
+            Kind::Plain => line.to_owned(),
+            Kind::Markdown if line.starts_with("![") || line.starts_with("```") => return None,
+            Kind::Markdown => {
+                let line = line.trim_start_matches(['#', '>']).trim_start();
+                let line = ["- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "+ "]
+                    .iter()
+                    .find_map(|marker| line.strip_prefix(marker))
+                    .unwrap_or(line);
+                line.replace(['*', '`'], "")
+                    .replace("__", "")
+                    .trim()
+                    .to_owned()
+            }
+        };
+        (!line.is_empty()).then_some(line)
+    })
+}
+
+/// The note's first line of text.
+pub fn title_of(text: &str, kind: Kind) -> Option<String> {
+    text_lines(text, kind)
+        .next()
         .map(|line| line.chars().take(60).collect())
+}
+
+/// The line after the title, for the list of notes.
+pub fn excerpt_of(text: &str, kind: Kind) -> Option<String> {
+    text_lines(text, kind)
+        .nth(1)
+        .map(|line| line.chars().take(80).collect())
 }
 
 /// Letters, digits, `-` and `_` (anything else becomes `-`), up to `max`.
@@ -223,14 +261,192 @@ pub fn import_photo(folder: &Path, source: &Path) -> io::Result<String> {
     Ok(link)
 }
 
-/// The `photos/...` links in a note, in order.
+/// The `photos/...` links in a note, in order, each once. A link that climbs
+/// out of the folder (`photos/../..`) is not a photo of ours: locking a note
+/// deletes the plain copies of its photos.
 pub fn photo_links(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
     text.match_indices("](photos/")
         .filter_map(|(start, _)| {
             let rest = &text[start + 2..];
             Some(rest[..rest.find(')')?].to_owned())
         })
+        .filter(|link| {
+            Path::new(link)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        })
+        .filter(|link| seen.insert(link.clone()))
         .collect()
+}
+
+/// `text` with its photo links changed as `names` says (old link, new link).
+/// In one pass, so a new link is never taken for an old one.
+pub fn relink(text: &str, names: &HashMap<String, String>) -> String {
+    let mut relinked = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("](photos/") {
+        let (before, link) = rest.split_at(start + 2);
+        let (link, after) = link.split_at(link.find(')').unwrap_or(link.len()));
+        relinked.push_str(before);
+        relinked.push_str(names.get(link).map_or(link, String::as_str));
+        rest = after;
+    }
+    relinked + rest
+}
+
+/// The photos behind `links` (link and content), read from the notes folder.
+/// Missing ones are left out.
+pub fn read_photos(folder: &Path, links: &[String]) -> io::Result<Vec<(String, Vec<u8>)>> {
+    links
+        .iter()
+        .filter_map(|link| match fs::read(folder.join(link)) {
+            Ok(bytes) => Some(Ok((link.clone(), bytes))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
+}
+
+/// True if a note in `folder` other than `except` links the photo `link`.
+pub fn photo_used_elsewhere(folder: &Path, link: &str, except: &Path) -> bool {
+    let needle = format!("]({link})");
+    list_notes(folder).unwrap_or_default().iter().any(|note| {
+        note != except
+            && fs::read(note)
+                .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(&needle))
+    })
+}
+
+/// Writes `text` at `path`, and its `photos` (link and content) in `photos/`
+/// next to it under free names. Returns the text with the new links. If it
+/// fails nothing is left of it: the note can be a locked one.
+pub fn save_with_photos(
+    path: &Path,
+    text: &str,
+    photos: &[(String, Vec<u8>)],
+) -> io::Result<String> {
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let mut copies = Vec::new();
+    let mut write = || {
+        let mut names = HashMap::new();
+        for (link, bytes) in photos {
+            // There already, from an earlier copy: one is enough.
+            if fs::read(folder.join(link)).is_ok_and(|other| other == *bytes) {
+                continue;
+            }
+            let source = Path::new(link);
+            let (copy, new_link) =
+                unused_photo_path(folder, &photo_stem(source), &photo_extension(source))?;
+            write_atomic(&copy, bytes)?;
+            copies.push(copy);
+            names.insert(link.clone(), new_link);
+        }
+        let text = relink(text, &names);
+        save(path, &text).map(|()| text)
+    };
+    let written = write();
+    if written.is_err() {
+        for copy in copies {
+            let _ = fs::remove_file(copy);
+        }
+    }
+    written
+}
+
+/// Deletes `file`; the error says which one it is.
+pub fn delete(file: &Path) -> io::Result<()> {
+    fs::remove_file(file)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", file.display())))
+}
+
+/// Deletes a note and the photos behind `links`, except those that other
+/// notes use, and the text that a crash in the middle of a save may have left.
+/// Tries every file, then reports the first that is still there.
+pub fn remove_note(folder: &Path, note: &Path, links: &[String]) -> io::Result<()> {
+    let photos = links
+        .iter()
+        .filter(|link| !photo_used_elsewhere(folder, link, note))
+        .map(|link| folder.join(link));
+    let others = photos.chain([temporary(note)]).filter(|file| file.exists());
+    std::iter::once(note.to_path_buf())
+        .chain(others)
+        .map(|file| delete(&file))
+        .fold(Ok(()), |first, result| first.and(result))
+}
+
+/// A note's text without its photos, and their links. In a plain note they are
+/// the last lines of the file, one Markdown link each, so that any Markdown
+/// program shows them; in a Markdown note they are part of the text.
+pub fn split_photos(text: &str, kind: Kind) -> (&str, Vec<String>) {
+    let mut body = text;
+    let mut photos = Vec::new();
+    while kind == Kind::Plain {
+        let lines = body.strip_suffix('\n').unwrap_or(body);
+        let line = lines.rsplit('\n').next().unwrap_or_default();
+        let mut links = photo_links(line);
+        if links.len() != 1 || line.trim_end() != format!("![]({})", links[0]) {
+            break;
+        }
+        photos.append(&mut links);
+        body = &body[..lines.len() - line.len()];
+    }
+    if !photos.is_empty() {
+        body = body.strip_suffix("\n\n").unwrap_or(body);
+    }
+    photos.reverse();
+    (body, photos)
+}
+
+/// The opposite of `split_photos`.
+pub fn join_photos(body: &str, photos: &[String]) -> String {
+    if photos.is_empty() {
+        return body.to_owned();
+    }
+    let links: String = photos
+        .iter()
+        .map(|link| format!("![]({link})\n"))
+        .collect();
+    format!("{body}\n\n{links}")
+}
+
+/// A plain note's text as Markdown that shows just what was typed: signs such
+/// as `**` stay signs, and each line stays a line.
+pub fn to_markdown(text: &str) -> String {
+    let mut markdown = String::with_capacity(text.len() + text.len() / 8);
+    for line in text.lines() {
+        let words = line.trim_start();
+        if words.is_empty() {
+            markdown.push('\n');
+            continue;
+        }
+        // Markdown drops the spaces before a line, or takes it for code.
+        for c in line[..line.len() - words.len()].chars() {
+            markdown.push_str(&"\u{a0}".repeat(if c == '\t' { 4 } else { 1 }));
+        }
+        let digits = words.bytes().take_while(u8::is_ascii_digit).count();
+        let mut before = ' ';
+        for (i, c) in words.char_indices() {
+            let after = words[i + c.len_utf8()..].chars().next().unwrap_or(' ');
+            let is_sign = match c {
+                '\\' | '`' | '*' | '[' | '<' => true,
+                '~' => before == '~' || after == '~',
+                // Between letters it's part of the word.
+                '_' => !(before.is_alphanumeric() && after.is_alphanumeric()),
+                '#' | '>' | '-' | '+' | '=' | '|' => i == 0,
+                '.' | ')' => digits > 0 && i == digits,
+                _ => false,
+            };
+            if is_sign {
+                markdown.push('\\');
+            }
+            markdown.push(c);
+            before = c;
+        }
+        // The two spaces keep the line break.
+        markdown.push_str("  \n");
+    }
+    markdown
 }
 
 /// What to put between a note's text and something added at its end, so
@@ -245,12 +461,9 @@ pub fn separator(text: &str) -> &'static str {
     }
 }
 
-/// Adds `snippet` at the end of the note file at `path`.
-pub fn append(path: &Path, snippet: &str) -> io::Result<()> {
-    let mut text = read(path)?;
-    text.push_str(separator(&text));
-    text.push_str(snippet);
-    save(path, &text)
+/// `text` with `snippet` added at its end.
+pub fn appended(text: &str, snippet: &str) -> String {
+    format!("{text}{}{snippet}", separator(text))
 }
 
 #[cfg(test)]
@@ -259,12 +472,157 @@ mod tests {
 
     #[test]
     fn note_names_and_kinds() {
-        assert_eq!(kind(Path::new("a.TXT")), Kind::Text);
-        assert_eq!(kind(Path::new("a.txt.age")), Kind::Text);
-        assert_eq!(kind(Path::new("a.md.age")), Kind::Markdown);
-        assert!(is_locked(Path::new("x.txt.age")) && !is_locked(Path::new("x.txt")));
-        assert_eq!(display_name(Path::new("Bank PINs.md.age")), "Bank PINs");
-        assert_eq!(display_name(Path::new("list.txt")), "list");
-        assert!(is_random_name("0123456789abcdef") && !is_random_name("Bank PINs"));
+        for (name, expected, title) in [
+            ("Bank PINs.md", Kind::Markdown, "Bank PINs"),
+            ("Milk.Note.MD", Kind::Plain, "Milk"),
+            ("list.TXT", Kind::Plain, "list"),
+        ] {
+            assert_eq!(kind(Path::new(name)), expected);
+            assert_eq!(display_name(Path::new(name)), title);
+        }
+        assert_eq!(file_name_for("milk **bread**: 2?").unwrap(), "milk bread 2");
+        assert_eq!(file_name_for("***"), None);
+        // A Markdown note doesn't become a plain one because of its title.
+        let name = file_name_for("Release.note").unwrap();
+        assert_eq!(kind(Path::new(&format!("{name}.md"))), Kind::Markdown);
+    }
+
+    #[test]
+    fn photos_of_plain_notes_are_the_last_lines() {
+        let photos = ["photos/a.jpg".to_owned(), "photos/b.png".to_owned()];
+        for body in ["", "milk", "milk\n", "milk\n\n\n", "![](photos/x.jpg) milk"] {
+            let file = join_photos(body, &photos);
+            assert_eq!(split_photos(&file, Kind::Plain), (body, photos.to_vec()));
+            assert_eq!(split_photos(&file, Kind::Markdown), (&*file, vec![]));
+            assert_eq!(join_photos(body, &[]), body);
+        }
+        let file = "\r\nmilk\r\n![](photos/a.jpg)\r\n![](photos/b.png)";
+        assert_eq!(split_photos(file, Kind::Plain).1, photos);
+        let outside = "milk\n\n![](photos/../../x.jpg)\n";
+        assert_eq!(split_photos(outside, Kind::Plain), (outside, vec![]));
+        assert_eq!(title_of(&join_photos("", &photos), Kind::Plain), None);
+    }
+
+    /// The Markdown made from a plain note, read back, shows the same text.
+    #[test]
+    fn plain_text_as_markdown_shows_what_was_typed() {
+        assert_eq!(to_markdown("milk\n\nbread"), "milk  \n\nbread  \n");
+        assert_eq!(
+            to_markdown("a_b https://x.it/~me/a_b?c=1&d=2"),
+            "a_b https://x.it/~me/a_b?c=1&d=2  \n",
+            "words and addresses stay as they are"
+        );
+        let lines = [
+            "**bold** *it* _x_ __y__ ~~z~~ `code` \\",
+            "# title",
+            "> quote",
+            "- [ ] milk",
+            "+ 1",
+            "1. one",
+            "2) two",
+            "    four spaces *here*",
+            "===",
+            "---",
+            "[link](https://x.it) <b> ![](photos/a.jpg)",
+            "| a | b |",
+            "|---|---|",
+        ];
+        let markdown = to_markdown(&lines.join("\n"));
+        let mut shown = String::new();
+        use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+        let options = Options::all() - Options::ENABLE_SMART_PUNCTUATION;
+        for event in Parser::new_ext(&markdown, options) {
+            match event {
+                Event::Text(text) => shown.push_str(&text),
+                Event::HardBreak => shown.push('\n'),
+                Event::Start(Tag::Paragraph) | Event::End(TagEnd::Paragraph) => {}
+                event => panic!("{event:?} in {markdown}"),
+            }
+        }
+        assert_eq!(shown.replace('\u{a0}', " "), lines.join("\n"));
+    }
+
+    #[test]
+    fn copies_never_replace_other_photos() {
+        let folder =
+            std::env::temp_dir().join(format!("openscribble-copies-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        save(&folder.join("photos/a.jpg"), "someone else's").unwrap();
+        let text = "![](photos/a.jpg) ![](photos/b.jpg)";
+        let photos = ["photos/a.jpg", "photos/b.jpg"].map(|link| (link.into(), b"new".to_vec()));
+        // The second time the copies are there already.
+        for _ in 0..2 {
+            save_with_photos(&folder.join("Trip.md"), text, &photos).unwrap();
+        }
+        assert_eq!(read(&folder.join("photos/a.jpg")).unwrap(), "someone else's");
+        for link in photo_links(&read(&folder.join("Trip.md")).unwrap()) {
+            assert_eq!(read(&folder.join(link)).unwrap(), "new");
+        }
+        // The note can't be written: its photos don't stay there either.
+        let files = |folder: &Path| fs::read_dir(folder).unwrap().count();
+        let before = files(&folder.join("photos"));
+        fs::create_dir(folder.join("Taken.md")).unwrap();
+        let photos = [("photos/a.jpg".to_owned(), b"newer".to_vec())];
+        save_with_photos(&folder.join("Taken.md"), text, &photos).unwrap_err();
+        assert_eq!(files(&folder.join("photos")), before);
+        assert_eq!(files(&folder), 3, "a .tmp is left");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn titles_and_excerpts_skip_the_markdown() {
+        let md = Kind::Markdown;
+        let text = "![](photos/a.jpg)\n# Trip\n\n- [ ] buy **bread**\nmore";
+        assert_eq!(title_of(text, md).as_deref(), Some("Trip"));
+        assert_eq!(excerpt_of(text, md).as_deref(), Some("buy bread"));
+        assert_eq!(title_of("**Bold** `title`", md).as_deref(), Some("Bold title"));
+        assert_eq!(excerpt_of("only a title", md), None);
+        assert_eq!(
+            title_of("  milk, *bread*\n", Kind::Plain).as_deref(),
+            Some("milk, *bread*"),
+            "plain text stays as written"
+        );
+    }
+
+    #[test]
+    fn photo_links_are_found_and_changed() {
+        let text = "![](photos/a.jpg) ![](photos/b.png) ![](photos/a.jpg) ![](photos/../x.md)";
+        assert_eq!(
+            photo_links(text),
+            ["photos/a.jpg", "photos/b.png"],
+            "each once, and nothing outside the folder"
+        );
+        // `a` takes the name `b` had: `b` must not follow it.
+        let names = HashMap::from([
+            ("photos/a.jpg".to_owned(), "photos/b.png".to_owned()),
+            ("photos/b.png".to_owned(), "photos/c.png".to_owned()),
+        ]);
+        assert_eq!(
+            relink(text, &names),
+            "![](photos/b.png) ![](photos/c.png) ![](photos/b.png) ![](photos/../x.md)"
+        );
+        assert_eq!(relink("cut short ](photos/a", &names), "cut short ](photos/a");
+    }
+
+    #[test]
+    fn removing_a_note_keeps_photos_that_others_use() {
+        let folder =
+            std::env::temp_dir().join(format!("openscribble-storage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        for (name, text) in [
+            ("photos/shared.jpg", "1"),
+            ("photos/own.jpg", "2"),
+            ("A.md", "![](photos/shared.jpg) ![](photos/own.jpg)"),
+            (".A.md.tmp", "half a save"),
+            ("B.md", "![](photos/shared.jpg)"),
+        ] {
+            save(&folder.join(name), text).unwrap();
+        }
+        let links = ["photos/shared.jpg".to_owned(), "photos/own.jpg".to_owned()];
+        remove_note(&folder, &folder.join("A.md"), &links).unwrap();
+        assert!(!folder.join("A.md").exists() && !folder.join("photos/own.jpg").exists());
+        assert!(!folder.join(".A.md.tmp").exists());
+        assert!(folder.join("B.md").exists() && folder.join("photos/shared.jpg").exists());
+        fs::remove_dir_all(&folder).unwrap();
     }
 }

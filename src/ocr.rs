@@ -24,27 +24,19 @@ const SHARED_DICTIONARY: &str = "ppocrv6_dict.txt";
 
 static RUNTIME_LOADED: AtomicBool = AtomicBool::new(false);
 
-/// Where the models are kept: the app's data folder.
-pub fn models_dir() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_default()
-        .join("openscribble")
-        .join("models")
-}
-
-/// Points the OCR library at our models folder. Must run first thing in
-/// `main`, while the program still has a single thread.
+/// Points the OCR library at the models folder in the app's folder. Must run
+/// first thing in `main`, while the program still has a single thread.
 pub fn use_app_folder_for_models() {
     if std::env::var_os("OAR_HOME").is_none() {
         // SAFETY: called at the start of `main`, before any thread exists.
-        unsafe { std::env::set_var("OAR_HOME", models_dir()) };
+        unsafe { std::env::set_var("OAR_HOME", crate::paths::models_dir()) };
     }
 }
 
 fn models_home() -> PathBuf {
     std::env::var_os("OAR_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(models_dir)
+        .unwrap_or_else(crate::paths::models_dir)
 }
 
 fn files(model: OcrModel) -> [&'static str; 3] {

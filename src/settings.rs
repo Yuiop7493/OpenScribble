@@ -1,9 +1,9 @@
 //! The user's settings, in a small text file (`settings.txt` in the app's
-//! config folder), one `name = value` per line.
+//! folder, see `paths`), one `name = value` per line.
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Which PP-OCRv6 models read the text in photos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,26 +40,14 @@ impl OcrModel {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub ocr_model: OcrModel,
-    /// Locked notes and their photos get random file names. Off by default:
-    /// names stay readable and only the content is encrypted.
-    pub hide_locked_names: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             ocr_model: OcrModel::Small,
-            hide_locked_names: false,
         }
     }
-}
-
-/// `<config dir>/openscribble/settings.txt`.
-pub fn default_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_default()
-        .join("openscribble")
-        .join("settings.txt")
 }
 
 /// The settings saved at `path`; defaults for anything missing.
@@ -72,14 +60,10 @@ pub fn load(path: &Path) -> Settings {
         let Some((name, value)) = line.split_once('=') else {
             continue;
         };
-        match (name.trim(), value.trim()) {
-            ("ocr_model", value) => {
-                if let Some(model) = OcrModel::ALL.into_iter().find(|m| m.name() == value) {
-                    settings.ocr_model = model;
-                }
-            }
-            ("hide_locked_names", value) => settings.hide_locked_names = value == "true",
-            _ => {}
+        if name.trim() == "ocr_model"
+            && let Some(model) = OcrModel::ALL.into_iter().find(|m| m.name() == value.trim())
+        {
+            settings.ocr_model = model;
         }
     }
     settings
@@ -89,11 +73,7 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
-    let text = format!(
-        "ocr_model = {}\nhide_locked_names = {}\n",
-        settings.ocr_model.name(),
-        settings.hide_locked_names
-    );
+    let text = format!("ocr_model = {}\n", settings.ocr_model.name());
     crate::storage::write_atomic(path, text.as_bytes())
 }
 
@@ -110,7 +90,6 @@ mod tests {
 
         let chosen = Settings {
             ocr_model: OcrModel::Medium,
-            hide_locked_names: true,
         };
         save(&path, &chosen).unwrap();
         assert_eq!(load(&path), chosen);
