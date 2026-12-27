@@ -13,7 +13,7 @@ use iced::widget::text_editor::{Action, Content, Cursor, Edit, Position};
 use iced::{Font, Theme, font};
 
 use crate::editor::{self, Tool, line_text};
-use crate::style;
+use crate::{links, search, style};
 
 /// How a letter looks: a sum of these.
 pub type Look = u8;
@@ -272,6 +272,11 @@ impl Formatting {
         true
     }
 
+    /// The cursor was moved without `perform`.
+    pub fn moved(&mut self, content: &Content) {
+        self.typing = self.look_at_cursor(content);
+    }
+
     /// A button of the toolbar: changes the selection, or what is typed next.
     /// True if the text changed.
     pub fn apply(&mut self, content: &mut Content, tool: Tool) -> bool {
@@ -471,9 +476,17 @@ fn select(content: &mut Content, start: Position, end: Position) {
 /// Only for `Painter`: the box of a thing to do.
 const BOX: Look = 16;
 
-/// Paints the looks on the text field.
+/// Only for `Painter`: what the user searches.
+const FOUND: Look = 32;
+
+/// Only for `Painter`: a web address.
+const LINK: Look = 64;
+
+/// Paints on the text field the looks, and the words that are searched. A
+/// Markdown note only has these.
 pub struct Painter {
     looks: Arc<Looks>,
+    search: String,
     /// The font of the note.
     font: Font,
     /// The next line to paint.
@@ -481,22 +494,27 @@ pub struct Painter {
 }
 
 impl Highlighter for Painter {
-    type Settings = (Arc<Looks>, Font);
+    type Settings = (Arc<Looks>, Font, String);
     type Highlight = (Look, Font);
     type Iterator<'a> = std::vec::IntoIter<(Range<usize>, (Look, Font))>;
 
-    fn new((looks, font): &Self::Settings) -> Self {
+    fn new((looks, font, search): &Self::Settings) -> Self {
         Self {
             looks: looks.clone(),
+            search: search.clone(),
             font: *font,
             line: 0,
         }
     }
 
     /// Another font makes iced paint every line again by itself.
-    fn update(&mut self, (looks, font): &Self::Settings) {
+    fn update(&mut self, (looks, font, search): &Self::Settings) {
         let lines = self.looks.iter().zip(looks.iter());
         self.change_line(lines.take_while(|(old, new)| old == new).count());
+        if self.search != *search {
+            self.change_line(0);
+            self.search.clone_from(search);
+        }
         self.looks = looks.clone();
         self.font = *font;
     }
@@ -510,7 +528,7 @@ impl Highlighter for Painter {
         self.line += 1;
         let marker = marker(text).unwrap_or_default();
         let mut end = marker.len();
-        let tick_box = matches!(marker, TO_DO | DONE).then_some((0..end - 1, BOX));
+        let tick_box = matches!(marker, TO_DO | DONE).then(|| (0..end - 1, BOX));
         let runs = looks.get(end..).unwrap_or_default().chunk_by(|a, b| a == b);
         let spans = runs.map(|run| {
             let start = end;
@@ -518,6 +536,25 @@ impl Highlighter for Painter {
             (start..end, run[0])
         });
         let spans = tick_box.into_iter().chain(spans.filter(|(_, look)| *look != 0));
+        // The last ones go over the others, with the same look.
+        let links = links::find(text).into_iter().map(|(range, _)| (range, LINK));
+        let found = search::find(text, &self.search).into_iter().map(|range| (range, FOUND));
+        let over = links.chain(found).flat_map(|(range, look)| {
+            let mut end = range.start;
+            let runs = looks.get(range.clone()).unwrap_or_default().chunk_by(|a, b| a == b);
+            let mut spans: Vec<_> = runs
+                .map(|run| {
+                    let start = end;
+                    end += run.len();
+                    (start..end, run[0] | look)
+                })
+                .collect();
+            if spans.is_empty() {
+                spans.push((range, look));
+            }
+            spans
+        });
+        let spans = spans.chain(over);
         let spans: Vec<_> = spans.map(|(range, look)| (range, (look, self.font))).collect();
         spans.into_iter()
     }
@@ -529,7 +566,8 @@ impl Highlighter for Painter {
 
 /// How `Painter` shows a look, in a note with this font. A title has a colour
 /// because the text field draws all its text in one size.
-pub fn format((look, font): &(Look, Font), _theme: &Theme) -> Format<Font> {
+pub fn format((look, font): &(Look, Font), theme: &Theme) -> Format<Font> {
+    let colors = style::colors(theme);
     let mut font = if look & CODE != 0 {
         style::CODE
     } else {
@@ -545,8 +583,13 @@ pub fn format((look, font): &(Look, Font), _theme: &Theme) -> Format<Font> {
         // Windows would show ☑ as a coloured picture and ☐ as a sign.
         font = Font::with_name("Segoe UI Symbol");
     }
+    let color = match look {
+        look if look & FOUND != 0 => Some(colors.warning),
+        look if look & (TITLE | LINK) != 0 => Some(colors.accent),
+        _ => None,
+    };
     Format {
-        color: (look & TITLE != 0).then_some(style::ACCENT),
+        color,
         font: Some(font),
     }
 }

@@ -1,0 +1,14 @@
+# Makes assets/things/words.bin after a change to words.txt (see main.rs).
+[package]
+name = "things"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "things"
+path = "main.rs"
+
+[dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }

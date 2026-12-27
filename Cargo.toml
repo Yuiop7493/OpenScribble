@@ -11,7 +11,7 @@ default = ["ocr"]
 # Reading the text in photos (PaddleOCR through ONNX Runtime). Build without
 # it with `cargo build --release --no-default-features`: a smaller app that
 # needs no ONNX Runtime.
-ocr = ["dep:oar-ocr", "dep:ort"]
+ocr = ["dep:oar-ocr", "dep:ort", "dep:sha2", "dep:ureq"]
 
 [dependencies]
 # Only to import the notes locked by version 0.1 (see src/legacy.rs).
@@ -39,17 +39,25 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 oar-ocr = { version = "0.11", default-features = false, features = ["auto-download", "simd"], optional = true }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"], optional = true }
 rfd = "0.18"
+# Like `ureq` below, only for src/vision.rs: the ones that oar-ocr uses.
+sha2 = { version = "0.11", optional = true }
 sys-locale = "0.3.2"
 tokio = { version = "1", features = ["rt"] }
 unic-langid = "0.9.6"
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
 
-# Only for src/shutdown.rs.
+# For src/clipboard.rs, src/shutdown.rs and src/trash.rs.
 [target.'cfg(unix)'.dependencies]
 async-signal = "0.2"
-[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+# The one that iced uses for text.
+clipboard-win = "5.4"
+windows-sys = { version = "0.61", features = [
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # The one that iced 0.14 uses, with three changes ("OpenScribble" in its
 # sources): the letters of a word can look different, a fix that came in 0.16; a

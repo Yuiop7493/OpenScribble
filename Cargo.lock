@@ -3466,6 +3466,7 @@ dependencies = [
  "argon2",
  "async-signal",
  "chacha20poly1305",
+ "clipboard-win",
  "dirs",
  "fluent-bundle",
  "iced",
@@ -3476,9 +3477,11 @@ dependencies = [
  "ort",
  "pulldown-cmark",
  "rfd",
+ "sha2 0.11.1",
  "sys-locale",
  "tokio",
  "unic-langid",
+ "ureq",
  "windows-sys 0.61.2",
 ]
 

@@ -6,30 +6,47 @@
 // Release builds on Windows open no console window next to the app.
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
+// Without OCR nothing makes captions, but those of photos that go away do too.
+#[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+mod backup;
+mod captions;
+mod clipboard;
 mod editor;
 mod fonts;
+mod frame;
+mod history;
 mod i18n;
 mod icons;
 mod legacy;
+mod links;
 #[cfg(feature = "ocr")]
 mod ocr;
 mod paths;
 mod photos;
 mod rich;
+mod search;
 mod settings;
 mod shutdown;
 mod storage;
 mod style;
+mod trash;
 mod vault;
+#[cfg(feature = "ocr")]
+mod vision;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
+use captions::{Caption, Captions};
+use clipboard::Found;
 use editor::Tool;
+use frame::Frame;
+use history::{History, Moment};
 use i18n::{t, t_with};
-use iced::widget::text_editor::{Action, Binding, Edit, KeyPress};
+use iced::widget::text_editor::{Action, Binding, Edit, KeyPress, Status as FieldStatus};
 use iced::widget::{
     Text, button, column, container, hover, image, markdown, mouse_area, opaque, operation,
     pick_list, responsive, row, scrollable, selector, space, stack, text, text_editor, text_input,
@@ -41,7 +58,7 @@ use iced::{
 };
 use icons::icon;
 use legacy::OldNote;
-use photos::Picture;
+use photos::{Photo, Picture};
 use rich::Formatting;
 use settings::{OcrModel, Settings};
 use storage::Kind;
@@ -49,6 +66,23 @@ use vault::{OpenError, Vault};
 
 /// How often the open note is written to disk while it changes.
 const AUTOSAVE: Duration = Duration::from_secs(7);
+
+/// How often to see if the locked notes have to lock again.
+const IDLE_CHECK: Duration = Duration::from_secs(15);
+
+/// When the user last touched the app, as `now` says it. Not in `App`: that
+/// takes a message, and then every move of the mouse draws the window again.
+static LAST_USE: AtomicU64 = AtomicU64::new(0);
+
+/// Ctrl is down. Not in `App` for the same reason.
+static CTRL: AtomicBool = AtomicBool::new(false);
+
+/// Seconds since 1970. An `Instant` stands still on Linux while the computer
+/// sleeps.
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    since.unwrap_or_default().as_secs()
+}
 
 /// Photo formats offered by "Add photo".
 const PHOTO_TYPES: [&str; 7] = ["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"];
@@ -61,6 +95,8 @@ const NOTE_FIELD: &str = "note";
 /// The first field of the password screens, likewise.
 const PASSWORD_FIELD: &str = "password";
 const REPEAT_FIELD: &str = "password-repeat";
+/// What to look for in the notes.
+const SEARCH_FIELD: &str = "search";
 /// Where to type the name of a note.
 const NAME_FIELD: &str = "name";
 /// Where to type the word that confirms the deletion of all locked notes.
@@ -77,8 +113,8 @@ const SECRET_KEYS: &str = "↑↑↓↓←→←→ba";
 /// Height of the photos under a plain note.
 const PHOTO_HEIGHT: f32 = 140.0;
 
-/// The menu of a note: four buttons.
-const MENU: Size = Size::new(180.0, 147.0);
+/// The menu of a note: five buttons.
+const MENU: Size = Size::new(180.0, 182.0);
 
 fn main() -> iced::Result {
     // By default glibc keeps the memory of big things that are gone: 60 MB
@@ -92,10 +128,10 @@ fn main() -> iced::Result {
     ocr::use_app_folder_for_models();
     iced::application(App::new, App::update, App::view)
         .title(App::title)
-        .theme(|_: &App| style::THEME.clone())
+        .theme(App::theme)
         .settings(app_settings())
         .subscription(App::subscription)
-        .window(window_settings())
+        .window(window_settings(settings::load(&paths::settings_file()).frame))
         .run()
 }
 
@@ -112,9 +148,9 @@ fn app_settings() -> iced::Settings {
     }
 }
 
-/// Size and icon of the window; on Linux also the application id, which the
-/// desktop matches with `openscribble.desktop` (taskbar icon and name).
-fn window_settings() -> window::Settings {
+/// Place, size and icon of the window; on Linux also the application id, which
+/// the desktop matches with `openscribble.desktop` (taskbar icon and name).
+fn window_settings(frame: Option<Frame>) -> window::Settings {
     let icon = ::image::load_from_memory(include_bytes!("../assets/openscribble.png"))
         .ok()
         .and_then(|png| {
@@ -123,9 +159,6 @@ fn window_settings() -> window::Settings {
             window::icon::from_rgba(rgba.into_raw(), width, height).ok()
         });
     window::Settings {
-        size: Size::new(1000.0, 700.0),
-        // Narrower than this, the toolbar's buttons don't fit.
-        min_size: Some(Size::new(760.0, 450.0)),
         icon,
         // The app saves first.
         exit_on_close_request: false,
@@ -134,12 +167,12 @@ fn window_settings() -> window::Settings {
             application_id: "openscribble".to_owned(),
             ..Default::default()
         },
-        ..window::Settings::default()
+        ..frame::settings(frame)
     }
 }
 
 /// Where a note is kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Place {
     /// A file in the notes folder.
     File(PathBuf),
@@ -166,6 +199,10 @@ struct Note {
     title: Option<String>,
     /// The line after the title.
     excerpt: Option<String>,
+    /// It has the words that are searched, if there are any.
+    found: bool,
+    /// It's before the others in the list.
+    pinned: bool,
 }
 
 impl Note {
@@ -174,6 +211,8 @@ impl Note {
             place,
             title: None,
             excerpt: None,
+            found: true,
+            pinned: false,
         };
         note.describe(text.unwrap_or_default());
         note
@@ -242,10 +281,10 @@ enum Modal {
         error: Option<String>,
         busy: bool,
     },
-    /// A photo was picked: put it in the note, or read its text?
-    PhotoChoice(PathBuf),
-    /// Reading the photo needs a model that isn't downloaded yet.
-    ConfirmDownload(PathBuf),
+    /// Photos were picked: put them in the note, or read their text?
+    PhotoChoice(Vec<Photo>),
+    /// Reading the photos needs a model that isn't downloaded yet.
+    ConfirmDownload(Vec<Photo>),
     /// A photo of a plain note (its link), big.
     Photo(String),
     /// What can be done with a note, under its `row` of the list.
@@ -288,18 +327,37 @@ struct App {
     /// The notes of both parts: the files in the notes folder, then the
     /// locked notes if they are open.
     notes: Vec<Note>,
+    /// The files of the pinned notes as they are written on the disk.
+    pins: BTreeSet<String>,
     current: Option<usize>,
+    /// The words to look for; only the notes that have them are listed.
+    search: String,
     content: text_editor::Content,
     /// How the text of the open note looks if it's a plain one.
     formatting: Formatting,
+    /// What was written in the open note since it was opened.
+    history: History,
     /// The photos of the open note if it's a plain one (their links).
     attached: Vec<String>,
     /// The photos of the open note loaded so far, by link.
     pictures: HashMap<String, Picture>,
+    /// Those of all the photos in the notes folder.
+    captions: Captions,
+    /// Those of the photos of locked notes, while they are open.
+    locked_captions: Captions,
+    /// A photo is getting its caption. Also once that failed: it would fail
+    /// again.
+    describing: bool,
+    /// How many photos have no caption yet.
+    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+    photos_left: usize,
     /// The finished page of the open Markdown note, shown instead of the text.
     preview: Option<Vec<markdown::Item>>,
     /// The Markdown of the open note as last read or written.
     on_disk: String,
+    /// What the file of the open note had in it then, to notice if another
+    /// program writes there too. `None` for a locked note.
+    file_text: Option<String>,
     /// The open note isn't like that any more.
     dirty: bool,
     status: Status,
@@ -322,6 +380,8 @@ struct App {
     downloading: bool,
     /// Inno Setup installed the app.
     installed: bool,
+    /// The window has the size for the screen.
+    fitted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -330,8 +390,14 @@ enum Message {
     ShowPart(Kind),
     Select(usize),
     NewNote,
+    FocusSearch,
+    SearchInput(String),
+    /// Goes to the next words found in the open note.
+    SearchNext,
     Edit(Action),
     Format(Tool),
+    Undo,
+    Redo,
     ShowPreview(bool),
     /// The photos of the note at this place are loaded.
     PhotosLoaded(Place, Vec<(String, Picture)>),
@@ -339,8 +405,18 @@ enum Message {
     RemovePhoto,
     LinkClicked(String),
     Autosave,
+    /// The window is there, but nobody sees it yet.
+    Opened(window::Id),
+    /// The window is in front again: other programs may have changed the files.
+    Focused,
     CloseRequested,
+    /// With the place of the window, to keep it for the next time.
+    Quit(Option<Frame>),
+    /// Ctrl+V, when there could be photos to paste.
+    Paste,
+    Pasted(Found),
     AddPhoto,
+    /// With the button, or dropped on the window.
     PhotoPicked(Option<PathBuf>),
     InsertPhoto,
     ExtractText,
@@ -349,6 +425,7 @@ enum Message {
     ShowNoteMenu(usize),
     /// The menu of a note, now that its row of the list was found.
     NoteMenu(Place, Rectangle),
+    TogglePin(Place),
     AskRename(Place),
     NameInput(String),
     Rename,
@@ -365,6 +442,9 @@ enum Message {
     ShowSettings,
     /// By its name in the list of languages.
     ChooseLanguage(String),
+    /// By its name, like the language.
+    ChooseTheme(String),
+    ChooseLockAfter(String),
     /// Opens or closes the list of the fonts.
     ShowFonts,
     /// The font of plain notes, by its name; `None` for the app's.
@@ -377,8 +457,23 @@ enum Message {
     DownloadModel,
     ModelDownloaded(Result<(), String>),
     DeleteModel,
+    ToggleCaptions(bool),
+    /// The caption of a photo, by its link.
+    Described {
+        locked: bool,
+        link: String,
+        caption: Result<Caption, String>,
+    },
+    DeleteCaptionModel,
+    Backup,
+    /// In a new folder in this one; `None` if the user changed idea.
+    BackupTo(Option<PathBuf>),
+    /// Where it is, or why it isn't.
+    BackupMade(Result<PathBuf, String>),
     ToggleLock(Place),
     LockSession,
+    /// Nobody has used the app for so many seconds.
+    Idle(u64),
     ShowUnlock,
     ChangePassword,
     ImportOldNotes,
@@ -416,9 +511,11 @@ impl App {
         i18n::init(settings.language.as_deref());
         let (mut app, mut task) = Self::with_folder(folder, paths::vault_file());
         fonts::load(&app.fonts_folder());
+        app.fitted = settings.frame.is_some();
         app.settings = settings;
         app.settings_file = Some(file);
         app.installed = paths::installed();
+        task = Task::batch([task, app.describe_next()]);
         if !repair.is_empty() {
             task = Task::batch([task, app.update(Message::AskDeleteLocked)]);
         }
@@ -436,13 +533,21 @@ impl App {
             part: Kind::Plain,
             other_part: None,
             notes: Vec::new(),
+            pins: BTreeSet::new(),
             current: None,
             content: text_editor::Content::new(),
             formatting: Formatting::default(),
+            history: History::default(),
             attached: Vec::new(),
             pictures: HashMap::new(),
+            captions: Captions::new(),
+            locked_captions: Captions::new(),
+            describing: false,
+            photos_left: 0,
             preview: None,
             on_disk: String::new(),
+            file_text: None,
+            search: String::new(),
             dirty: false,
             status: Status::Saved,
             notice: None,
@@ -455,6 +560,7 @@ impl App {
             settings_file: None,
             downloading: false,
             installed: false,
+            fitted: true,
         };
 
         let listed =
@@ -468,6 +574,8 @@ impl App {
                         Note::new(Place::File(path), text.as_deref())
                     })
                     .collect();
+                app.read_pins();
+                app.tidy_captions();
             }
             Err(error) => app.status = Status::Error(error.to_string()),
         }
@@ -486,7 +594,17 @@ impl App {
         t("app-title")
     }
 
+    fn theme(&self) -> Theme {
+        style::theme(self.settings.light)
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        self.save_pins();
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ShowPart(part) => {
                 if self.part == part || !self.save() {
@@ -504,11 +622,27 @@ impl App {
                 if self.current != Some(index)
                     && let Some(index) = self.saved(index)
                 {
-                    return self.open(index);
+                    let task = self.open(index);
+                    self.go_to_found(true);
+                    return task;
                 }
             }
+            Message::FocusSearch => {
+                if matches!(self.modal, Modal::None) {
+                    let focus = operation::focus(SEARCH_FIELD);
+                    return focus.chain(operation::select_all(SEARCH_FIELD));
+                }
+            }
+            Message::SearchInput(words) => {
+                self.search = words;
+                self.search_again();
+                self.go_to_found(true);
+            }
+            Message::SearchNext => self.go_to_found(false),
             Message::NewNote => {
                 if self.save() {
+                    // It doesn't have the words.
+                    let _ = self.update(Message::SearchInput(String::new()));
                     let path = storage::new_note_path(&self.folder, &t("untitled"), self.part);
                     match storage::save(&path, "") {
                         Ok(()) => {
@@ -524,16 +658,23 @@ impl App {
                 }
             }
             Message::Edit(action) => {
+                let click = matches!(action, Action::Click(_));
                 if let Some(index) = self.current
                     && self.perform(action)
                 {
                     self.edited(index);
+                }
+                if click && CTRL.load(Ordering::Relaxed)
+                    && let Some(address) = self.link_at_cursor()
+                {
+                    open_link(&address);
                 }
             }
             Message::Format(tool) => {
                 if let Some(index) = self.current
                     && self.preview.is_none()
                 {
+                    let before = self.moment();
                     let changed = match self.part {
                         Kind::Plain => self.formatting.apply(&mut self.content, tool),
                         Kind::Markdown => {
@@ -542,12 +683,15 @@ impl App {
                         }
                     };
                     if changed {
+                        self.history.keep_alone(before);
                         self.edited(index);
                     }
                     // The click on the button took the cursor away.
                     return operation::focus(NOTE_FIELD);
                 }
             }
+            Message::Undo => return self.undo(true),
+            Message::Redo => return self.undo(false),
             Message::ShowPreview(true) => {
                 if self.preview.is_none() {
                     self.preview = Some(markdown::parse(&self.content.text()).collect());
@@ -581,43 +725,70 @@ impl App {
             Message::Autosave => {
                 self.save();
             }
+            Message::Opened(id) => {
+                let placed = match self.settings.frame {
+                    Some(frame) => frame::put(id, frame),
+                    None => fit(id),
+                };
+                return placed.chain(frame::show(id));
+            }
+            Message::Focused => {
+                // On Wayland a window has no screen before it shows.
+                let fitted = std::mem::replace(&mut self.fitted, true);
+                let fit = if fitted { Task::none() } else { window::latest().and_then(fit) };
+                return Task::batch([fit, self.look_again(), self.describe_next()]);
+            }
             Message::CloseRequested => {
                 // If saving fails, stay open so the error shows; closing again quits anyway.
                 if self.save() || self.close_requested {
-                    return iced::exit();
+                    let before = self.settings.frame;
+                    let seen = window::latest().and_then(move |id| frame::of(id, before));
+                    let seen = seen.map(|frame| Message::Quit(Some(frame)));
+                    // Without a window nobody says where it is.
+                    return seen.chain(Task::done(Message::Quit(None)));
                 }
                 self.close_requested = true;
+            }
+            Message::Quit(frame) => {
+                if let (Some(_), Some(file)) = (frame, &self.settings_file) {
+                    // Only this one: another window of the app may have changed the others.
+                    let settings = Settings { frame, ..settings::load(file) };
+                    let _ = settings::save(file, &settings);
+                }
+                return iced::exit();
             }
             Message::AddPhoto => {
                 let pick = |dialog| Task::perform(pick_photo(dialog), Message::PhotoPicked);
                 return file_dialog().then(pick);
             }
             Message::PhotoPicked(None) => {}
-            Message::PhotoPicked(Some(source)) => {
-                if cfg!(feature = "ocr") {
-                    self.modal = Modal::PhotoChoice(source);
-                } else if let Some(index) = self.current {
-                    return self.insert_photo(index, &source);
-                }
+            Message::PhotoPicked(Some(path)) => return self.add_photos(vec![Photo::File(path)]),
+            Message::Paste => return clipboard::read().map(Message::Pasted),
+            Message::Pasted(Found::Text(text)) => {
+                let paste = Edit::Paste(Arc::new(text));
+                return self.handle(Message::Edit(Action::Edit(paste)));
+            }
+            Message::Pasted(Found::Photos(photos)) => return self.add_photos(photos),
+            Message::Pasted(Found::Problem(why)) => {
+                self.notice = Some(format!("{}: {why}", t("error")));
             }
             Message::InsertPhoto => {
-                if let Modal::PhotoChoice(source) = std::mem::replace(&mut self.modal, Modal::None)
-                    && let Some(index) = self.current
+                if let Modal::PhotoChoice(photos) = std::mem::replace(&mut self.modal, Modal::None)
                 {
-                    return self.insert_photo(index, &source);
+                    return self.insert_photos(&photos);
                 }
             }
             Message::ExtractText => {
-                if let Modal::PhotoChoice(source) = std::mem::replace(&mut self.modal, Modal::None)
+                if let Modal::PhotoChoice(photos) = std::mem::replace(&mut self.modal, Modal::None)
                 {
-                    return self.read_photo(source);
+                    return self.read_photos(photos);
                 }
             }
             Message::ConfirmDownload => {
-                if let Modal::ConfirmDownload(source) =
+                if let Modal::ConfirmDownload(photos) =
                     std::mem::replace(&mut self.modal, Modal::None)
                 {
-                    return self.start_reading(source);
+                    return self.start_reading(photos);
                 }
             }
             Message::PhotoRead(text) => {
@@ -645,6 +816,12 @@ impl App {
                 }
             }
             Message::NoteMenu(note, row) => self.modal = Modal::NoteMenu { note, row },
+            Message::TogglePin(note) => {
+                self.modal = Modal::None;
+                if let Err(error) = self.toggle_pin(&note) {
+                    self.status = Status::Error(error);
+                }
+            }
             Message::AskRename(note) => {
                 let name = storage::given_name(note.path()).unwrap_or_default();
                 self.modal = Modal::Rename { note, name };
@@ -731,6 +908,15 @@ impl App {
                     self.save_settings();
                 }
             }
+            Message::ChooseTheme(name) => {
+                self.settings.light = name == t("theme-light");
+                self.save_settings();
+            }
+            Message::ChooseLockAfter(name) => {
+                let chosen = settings::LOCK_AFTER.into_iter().find(|m| minutes(*m) == name);
+                self.settings.lock_after = chosen.unwrap_or(self.settings.lock_after);
+                self.save_settings();
+            }
             Message::ShowFonts => {
                 if let Modal::Settings { fonts, .. } = &mut self.modal {
                     *fonts = !*fonts;
@@ -758,6 +944,7 @@ impl App {
             Message::ChooseModel(model) => {
                 self.settings.ocr_model = model;
                 self.save_settings();
+                return self.describe_next();
             }
             Message::DownloadModel => return self.download_model(),
             Message::ModelDownloaded(result) => {
@@ -766,8 +953,53 @@ impl App {
                     Ok(()) => t("model-downloaded"),
                     Err(error) => format!("{}: {error}", t("error")),
                 });
+                return self.describe_next();
             }
             Message::DeleteModel => self.delete_model(),
+            Message::ToggleCaptions(on) => {
+                self.settings.captions = on;
+                self.save_settings();
+                self.search_again();
+                // Whatever went wrong, it can try again.
+                self.describing = false;
+                return self.download_for_captions();
+            }
+            Message::Described { locked, link, caption } => {
+                let new = |caption| Captions::from([(link, caption)]);
+                match caption.and_then(|caption| self.add_captions(locked, new(caption))) {
+                    Ok(()) => {
+                        self.describing = false;
+                        self.search_again();
+                        return self.describe_next();
+                    }
+                    Err(error) => self.notice = Some(format!("{}: {error}", t("error"))),
+                }
+            }
+            Message::DeleteCaptionModel => self.delete_caption_model(),
+            Message::Backup => {
+                return file_dialog().then(|dialog| {
+                    Task::perform(pick_backup_place(dialog), Message::BackupTo)
+                });
+            }
+            Message::BackupTo(None) => {}
+            Message::BackupTo(Some(place)) => {
+                // The line under the note says how it goes.
+                self.modal = Modal::None;
+                if self.save() {
+                    self.notice = Some(t("backup-working"));
+                    let (notes, vault) = (self.folder.clone(), self.vault_file.clone());
+                    let make = move || {
+                        backup::make(&notes, &vault, &place).map_err(|error| error.to_string())
+                    };
+                    return Task::perform(blocking(make), Message::BackupMade);
+                }
+            }
+            Message::BackupMade(result) => {
+                self.notice = Some(match result {
+                    Ok(path) => t_with("backup-done", &[("path", path.display().to_string())]),
+                    Err(error) => format!("{}: {error}", t("backup-failed")),
+                });
+            }
             Message::ToggleLock(note) => {
                 self.modal = Modal::None;
                 let index = self.position(&note).and_then(|index| self.saved(index));
@@ -782,7 +1014,7 @@ impl App {
                         return self.open_vault_then(AfterUnlock::Lock(note));
                     }
                 }
-                return self.load_pictures();
+                return Task::batch([self.load_pictures(), self.describe_next()]);
             }
             Message::LockSession => {
                 if self.save() {
@@ -791,6 +1023,20 @@ impl App {
                     if self.reading_photo.is_none() {
                         self.notice = None;
                     }
+                }
+            }
+            Message::Idle(seconds) => {
+                let after = self.settings.lock_after;
+                if self.vault.is_some() && after > 0 && seconds >= after * 60 {
+                    // It could be about a locked note.
+                    self.modal = Modal::None;
+                    self.after_unlock = None;
+                    let task = self.update(Message::LockSession);
+                    if self.vault.is_none() && self.reading_photo.is_none() {
+                        let time = [("time", minutes(after))];
+                        self.notice = Some(t_with("locked-by-itself", &time));
+                    }
+                    return task;
                 }
             }
             Message::ShowUnlock => return self.ask_password(false),
@@ -859,7 +1105,7 @@ impl App {
                 self.vault = Some(vault);
                 self.modal = Modal::None;
                 self.list_locked(self.current_place());
-                return self.run_after_unlock();
+                return Task::batch([self.run_after_unlock(), self.describe_next()]);
             }
             Message::OldNotesRead(Ok(notes)) => self.import_old(&notes),
             Message::Unlocked(Err(failure)) => {
@@ -952,15 +1198,46 @@ impl App {
         let mut active = vec![
             window::close_requests().map(|_| Message::CloseRequested),
             // The next window could be another program that opens the note.
-            event::listen_with(|event, _, _| match event {
-                Event::Window(window::Event::Unfocused) => Some(Message::Autosave),
-                _ => None,
+            event::listen_with(|event, _, id| {
+                if !matches!(event, Event::Window(_)) {
+                    LAST_USE.store(now(), Ordering::Relaxed);
+                }
+                match event {
+                    Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                        CTRL.store(modifiers.command(), Ordering::Relaxed);
+                        None
+                    }
+                    Event::Window(window::Event::Opened { .. }) => Some(Message::Opened(id)),
+                    Event::Window(window::Event::Unfocused) => Some(Message::Autosave),
+                    Event::Window(window::Event::Focused) => Some(Message::Focused),
+                    Event::Window(window::Event::FileDropped(path)) => {
+                        Some(Message::PhotoPicked(Some(path)))
+                    }
+                    Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                        match key.as_ref() {
+                            keyboard::Key::Character("f" | "F")
+                                if modifiers.command() && !modifiers.alt() =>
+                            {
+                                Some(Message::FocusSearch)
+                            }
+                            keyboard::Key::Named(keyboard::key::Named::F3) => {
+                                Some(Message::SearchNext)
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
             }),
             shutdown::warnings(),
         ];
         if self.dirty {
             // It starts with the first change: an idle app does nothing.
             active.push(time::every(AUTOSAVE).map(|_| Message::Autosave));
+        }
+        if self.vault.is_some() && self.settings.lock_after > 0 {
+            let idle = |_| Message::Idle(now().saturating_sub(LAST_USE.load(Ordering::Relaxed)));
+            active.push(time::every(IDLE_CHECK).map(idle));
         }
         if matches!(self.modal, Modal::Settings { .. }) {
             active.push(keyboard::listen().filter_map(|event| match event {
@@ -1017,7 +1294,7 @@ impl App {
             Kind::Markdown => "new-markdown",
         };
         let header = row![
-            icon(icons::NOTEBOOK).size(18).color(style::ACCENT),
+            icon(icons::NOTEBOOK).size(18).style(style::accent_text),
             text(t("app-title"))
                 .font(style::SEMIBOLD)
                 .size(15)
@@ -1043,22 +1320,48 @@ impl App {
         .style(style::switch);
 
         let mut list = column![].spacing(2);
-        let mut any_locked = false;
-        for (index, note) in self.notes.iter().enumerate() {
-            if note.kind() != self.part {
-                continue;
+        let listed = self.notes.iter().enumerate();
+        let listed = listed.filter(|(_, note)| note.kind() == self.part && note.found);
+        let mut any_pinned = false;
+        for title in ["pinned-section", "others-section", "lock-section"] {
+            let here = listed.clone().filter(|(_, note)| match title {
+                "pinned-section" => note.pinned,
+                "lock-section" => !note.pinned && note.locked(),
+                _ => !note.pinned && !note.locked(),
+            });
+            for (nth, (index, note)) in here.enumerate() {
+                any_pinned |= note.pinned;
+                if nth == 0 && (any_pinned || note.locked()) {
+                    let above = if note.pinned { 2 } else { 14 };
+                    let title = text(t(title)).size(12).style(style::muted_text);
+                    let title = container(title);
+                    list = list.push(title.padding(iced::padding::top(above).bottom(4).left(12)));
+                }
+                list = list.push(note_row(index, note, self.current == Some(index)));
             }
-            if note.locked() && !any_locked {
-                any_locked = true;
-                list = list.push(
-                    container(text(t("lock-section")).size(12).color(style::MUTED))
-                        .padding(iced::padding::top(14).bottom(4).left(12)),
-                );
-            }
-            list = list.push(note_row(index, note, self.current == Some(index)));
         }
 
-        let mut sidebar = column![header, parts, scroll(list).height(Fill)]
+        if !self.searched().is_empty() {
+            let found = |part| {
+                let notes = self.notes.iter();
+                notes.filter(|note| note.kind() == part && note.found).count()
+            };
+            let (here, there) = match self.part {
+                Kind::Plain => (found(Kind::Plain), found(Kind::Markdown)),
+                Kind::Markdown => (found(Kind::Markdown), found(Kind::Plain)),
+            };
+            let there = [("count", there.to_string())];
+            let hint = match self.part {
+                Kind::Plain => t_with("found-in-markdown", &there),
+                Kind::Markdown => t_with("found-in-plain", &there),
+            };
+            let nothing = (here == 0).then(|| hint_text(t("nothing-found")));
+            let there = (there[0].1 != "0").then(|| hint_text(hint));
+            let hints = column![].push(nothing).push(there).spacing(6);
+            list = list.push(container(hints).padding([8, 12]));
+        }
+
+        let mut sidebar = column![header, parts, self.search_field(), scroll(list).height(Fill)]
             .spacing(12)
             .padding(12);
         if self.old_notes {
@@ -1091,6 +1394,24 @@ impl App {
         sidebar.into()
     }
 
+    /// Where to type what to look for, with a button to stop.
+    fn search_field(&self) -> Element<'_, Message> {
+        let field = text_input(&t("search"), &self.search)
+            .id(SEARCH_FIELD)
+            .on_input(Message::SearchInput)
+            .on_submit(Message::SearchNext)
+            .size(13)
+            .padding([7, 10])
+            .style(style::input);
+        let stop = (!self.search.is_empty()).then(|| {
+            let stop = Message::SearchInput(String::new());
+            icon_button(text("×").size(16).line_height(1.0), t("stop-search"), Some(stop))
+        });
+        // As high with the button as without it.
+        let row = row![field].push(stop).spacing(6);
+        row.height(34).align_y(Alignment::Center).into()
+    }
+
     /// The menu of the note in `row` of the list, under it.
     fn note_menu(&self, note: &Place, row: Rectangle) -> Element<'_, Message> {
         let usable = self.reading_photo.is_none();
@@ -1102,8 +1423,11 @@ impl App {
             Place::File(_) => (icons::LOCK, "lock-note"),
             Place::Vault(_) => (icons::LOCK_OPEN, "remove-lock"),
         };
-        // The icon font has no sign for "export" and "delete".
+        let pinned = self.position(note).is_some_and(|index| self.notes[index].pinned);
+        let (pin, pin_label) = if pinned { ("↓", "unpin") } else { ("↑", "pin") };
+        // The icon font has no sign for "pin", "export" and "delete".
         let menu = container(column![
+            item(text(pin).size(16), pin_label, Message::TogglePin(note.clone())),
             item(icon(icons::PENCIL), "rename", Message::AskRename(note.clone())),
             item(text("↗").size(16), "export", Message::Export(note.clone())),
             item(icon(lock), lock_label, Message::ToggleLock(note.clone())),
@@ -1147,8 +1471,8 @@ impl App {
                 area = area.push(
                     container(
                         column![
-                            icon(icons::NOTEBOOK).size(40).color(style::LINE),
-                            text(t(hint)).color(style::MUTED),
+                            icon(icons::NOTEBOOK).size(40).style(style::faint_text),
+                            text(t(hint)).style(style::muted_text),
                         ]
                         .spacing(16)
                         .align_x(Alignment::Center),
@@ -1178,8 +1502,18 @@ impl App {
             ] {
                 // In a plain note nothing else says that it's on.
                 let on = self.formatting.typing & look != 0;
-                let glyph = icon(glyph).color_maybe(on.then_some(style::ACCENT));
+                let glyph = icon(glyph);
+                let glyph = if on { glyph.style(style::accent_text) } else { glyph };
                 bar = bar.push(icon_button(glyph, t(hint), Some(Message::Format(tool))));
+            }
+            bar = bar.push(space().width(8));
+            for (glyph, back, hint, message) in [
+                ("↺", true, "undo", Message::Undo),
+                ("↻", false, "redo", Message::Redo),
+            ] {
+                // The icon font has no sign for them.
+                let usable = self.history.can_go(back).then_some(message);
+                bar = bar.push(icon_button(text(glyph).size(16), t(hint), usable));
             }
         }
         // A photo goes in the text, not in its preview.
@@ -1212,9 +1546,11 @@ impl App {
     /// the finished page of a Markdown note.
     fn note_view(&self) -> Element<'_, Message> {
         if let Some(preview) = &self.preview {
-            let mut look = markdown::Style::from_palette(style::THEME.palette());
+            let mut look = markdown::Style::from_palette(self.theme().palette());
             look.font = style::FONT;
-            look.inline_code_highlight.background = style::SURFACE.into();
+            let colors = style::colors(&self.theme());
+            look.inline_code_highlight.background = colors.surface.into();
+            look.inline_code_color = colors.text;
             let settings = markdown::Settings {
                 h1_size: 28.into(),
                 h2_size: 22.into(),
@@ -1225,6 +1561,7 @@ impl App {
             };
             let viewer = NoteViewer {
                 photos: &self.pictures,
+                app: self,
             };
             let page = container(markdown::view_with(preview, settings, &viewer))
                 .padding([24, 32])
@@ -1261,10 +1598,7 @@ impl App {
         if matches!(self.modal, Modal::None) {
             editor = editor.on_action(Message::Edit);
         }
-        if self.part == Kind::Markdown {
-            return editor.into();
-        }
-        let looks = (self.formatting.looks.clone(), font);
+        let looks = (self.formatting.looks.clone(), font, self.searched().to_owned());
         editor.highlight_with::<rich::Painter>(looks, rich::format).into()
     }
 
@@ -1275,8 +1609,11 @@ impl App {
                 Some(picture) => container(image(picture.small.clone()).height(PHOTO_HEIGHT)),
                 None => container(hint_text(t("loading-photo"))).center_y(PHOTO_HEIGHT),
             };
+            let words = self.searched();
+            let caption = self.current_place().and_then(|place| self.caption(&place, link));
+            let found = !words.is_empty() && caption.is_some_and(|caption| caption.has(words));
             button(photo)
-                .style(style::ghost)
+                .style(if found { style::primary } else { style::ghost })
                 .padding(4)
                 .on_press(Message::ShowPhoto(link.clone()))
                 .into()
@@ -1292,12 +1629,12 @@ impl App {
             Status::Error(error) => row![
                 text(format!("{}: {error}", t("error")))
                     .size(12)
-                    .color(style::DANGER)
+                    .style(style::danger_text)
             ],
-            Status::Unsaved => row![text(t("unsaved")).size(12).color(style::MUTED)],
+            Status::Unsaved => row![text(t("unsaved")).size(12).style(style::muted_text)],
             Status::Saved if self.current.is_some() => row![
-                icon(icons::CHECK).size(12).color(style::MUTED),
-                text(t("saved")).size(12).color(style::MUTED),
+                icon(icons::CHECK).size(12).style(style::muted_text),
+                text(t("saved")).size(12).style(style::muted_text),
             ],
             Status::Saved => row![],
         };
@@ -1306,7 +1643,7 @@ impl App {
             .notice
             .clone()
             .or_else(problem)
-            .map(|notice| text(notice).size(12).color(style::TEXT));
+            .map(|notice| text(notice).size(12).style(style::normal_text));
         container(
             line.push(notice)
                 .spacing(8)
@@ -1378,8 +1715,9 @@ impl App {
                     text_button(t("close"), style::primary, Message::CancelModal),
                     text_button(t("remove-photo"), style::secondary, Message::RemovePhoto),
                 ];
+                let caption = self.caption_text(link).map(hint_text);
                 // The photo comes last: it takes the height that is left.
-                column![buttons.spacing(8), photo].spacing(14)
+                column![buttons.spacing(8)].push(caption).push(photo).spacing(14)
             }
             Modal::Rename { note, name } => {
                 let index = self.position(note);
@@ -1399,8 +1737,12 @@ impl App {
             Modal::DeleteNote(note) => {
                 let title = self.position(note).map(|index| self.notes[index].label());
                 let title = [("title", title.unwrap_or_default())];
+                let hint = match note {
+                    Place::File(_) => "delete-hint",
+                    Place::Vault(_) => "delete-locked-note-hint",
+                };
                 form("delete-title")
-                    .push(hint_text(t_with("delete-hint", &title)))
+                    .push(hint_text(t_with(hint, &title)))
                     .push(
                         row![
                             text_button(t("delete"), style::danger, Message::DeleteNote),
@@ -1415,7 +1757,7 @@ impl App {
                     .push(locked.then(|| {
                         text(t("export-locked"))
                             .size(13)
-                            .color(style::WARNING)
+                            .style(style::warning_text)
                     }))
                     .push(photos.then(|| hint_text(t("export-photos"))))
                     .push(
@@ -1447,7 +1789,7 @@ impl App {
                     .push(
                         text(t("delete-locked-warning"))
                             .size(13)
-                            .color(style::WARNING),
+                            .style(style::warning_text),
                     )
                     .push(
                         text_input(&t_with("delete-locked-confirm", &word), typed)
@@ -1469,10 +1811,14 @@ impl App {
                         .spacing(8),
                     )
             }
-            Modal::PhotoChoice(source) => {
-                let name = source.file_name().unwrap_or_default().to_string_lossy();
+            Modal::PhotoChoice(photos) => {
+                let name = match &photos[..] {
+                    [Photo::File(path)] => file_name(path),
+                    [Photo::Copied(_)] => t("photo-pasted"),
+                    _ => t_with("photos-chosen", &[("count", photos.len().to_string())]),
+                };
                 form("photo-choice-title")
-                    .push(hint_text(name.into_owned()))
+                    .push(hint_text(name))
                     .push(
                         row![
                             text_button(t("insert-photo"), style::primary, Message::InsertPhoto),
@@ -1509,7 +1855,12 @@ impl App {
         fonts: bool,
         error: &'a Option<String>,
     ) -> iced::widget::Column<'a, Message> {
-        let mut form = form("settings");
+        // With all of them the screen can scroll: the button is always in sight.
+        let title = text(t("settings")).font(style::SEMIBOLD).size(18).width(Fill);
+        let version = hint_text(format!("{} {}", t("app-title"), env!("CARGO_PKG_VERSION")));
+        let close = text_button(t("close"), style::primary, Message::CancelModal);
+        let title = row![title, version, close].spacing(14).align_y(Alignment::Center);
+        let mut form = column![title].spacing(14);
         if !self.installed && keys.contains(SECRET_KEYS) {
             form = form
                 .push(section(t("admin-section")))
@@ -1523,22 +1874,18 @@ impl App {
         // shortcut: iced draws the language half out of the list over the field.
         // Cut it there when they are enough to scroll, more than ten.
         let languages: Vec<_> = i18n::languages().map(|(_, name)| name).collect();
-        let language = row![
-            text(t("language-section"))
-                .font(style::SEMIBOLD)
-                .size(14)
-                .width(Fill),
-            pick_list(languages, Some(t("language-name")), Message::ChooseLanguage)
-                .text_size(14)
-                .padding([7, 12])
-                .style(style::choice)
-                .menu_style(style::choices),
-        ];
+        let language = t("language-name");
+        let themes = vec![t("theme-dark"), t("theme-light")];
+        let theme = themes[usize::from(self.settings.light)].clone();
+        let times = settings::LOCK_AFTER.map(minutes).to_vec();
+        let time = minutes(self.settings.lock_after);
         form = form
-            .push(language.align_y(Alignment::Center))
+            .push(choice_row("language-section", languages, language, Message::ChooseLanguage))
+            .push(choice_row("theme-section", themes, theme, Message::ChooseTheme))
             .push(self.font_field())
             .push(error_text(error))
             .push(fonts.then(|| self.font_list()))
+            .push(choice_row("lock-after-section", times, time, Message::ChooseLockAfter))
             .push(section(t("ocr-section")));
         #[cfg(not(feature = "ocr"))]
         {
@@ -1573,10 +1920,43 @@ impl App {
                     (!self.downloading).then_some(Message::DownloadModel),
                 )
             });
+            let on = self.settings.captions;
+            let switch = iced::widget::toggler(on).label(t("captions-switch"));
+            let switch = switch.text_size(14).size(18);
+            let switch = switch.on_toggle_maybe(
+                (!self.downloading).then_some(Message::ToggleCaptions),
+            );
+            let state = match (on, vision::ready(), ocr::models_ready(chosen)) {
+                (true, ..) if self.downloading => Some(t("working")),
+                (true, true, true) if self.photos_left == 0 => Some(t("captions-done")),
+                (true, true, true) => {
+                    Some(t_with("captions-left", &[("count", self.photos_left.to_string())]))
+                }
+                (true, ..) => Some(t("captions-need-model")),
+                (false, seen, read) if !seen || !read => {
+                    let sizes = [(seen, vision::MEGABYTES), (read, chosen.megabytes())];
+                    let mb: u32 = sizes.iter().filter(|(ready, _)| !ready).map(|(_, mb)| mb).sum();
+                    Some(t_with("captions-download", &[("mb", mb.to_string())]))
+                }
+                _ => None,
+            };
+            let delete = (!on && vision::ready()).then(|| {
+                let label = t("delete-captions-model");
+                text_button(label, style::secondary, Message::DeleteCaptionModel)
+            });
+            form = form
+                .push(section(t("captions-section")))
+                .push(switch)
+                .push(hint_text(t("captions-hint")))
+                .push(state.map(hint_text))
+                .push(delete);
         }
         let place =
             |label, path: &Path| hint_text(format!("{}: {}", t(label), path.display()));
         form = form
+            .push(section(t("backup-section")))
+            .push(hint_text(t("backup-hint")))
+            .push(text_button(t("backup"), style::secondary, Message::Backup))
             .push(section(t("files-section")))
             .push(place("notes-folder", &self.folder))
             .push(place("lock-section", &self.vault_file))
@@ -1587,11 +1967,6 @@ impl App {
         }
         let imported = self.fonts_folder();
         form.push(imported.exists().then(|| place("fonts-folder", &imported)))
-            .push(text_button(
-                t("close"),
-                style::primary,
-                Message::CancelModal,
-            ))
     }
 
     /// The font of plain notes, that opens the list of the others; it looks
@@ -1603,7 +1978,7 @@ impl App {
         row![
             text(t("font-section")).font(style::SEMIBOLD).size(14).width(Fill),
             text_button(t("import-font"), style::secondary, Message::ImportFont),
-            button(row![name, icons::arrow().color(style::MUTED)].spacing(12))
+            button(row![name, icons::arrow().style(style::muted_text)].spacing(12))
                 .style(style::secondary)
                 .padding([7, 12])
                 .on_press(Message::ShowFonts),
@@ -1647,11 +2022,15 @@ impl App {
     /// becomes the open note in the new list.
     fn list_locked(&mut self, open: Option<Place>) {
         self.notes.retain(|note| !note.locked());
+        self.locked_captions = self.vault.as_ref().map(Vault::captions).unwrap_or_default();
         if let Some(vault) = &self.vault {
             for name in vault.note_names() {
                 let text = vault.text(&name);
-                self.notes
-                    .push(Note::new(Place::Vault(name), text.as_deref()));
+                let pinned = vault.is_pinned(&name);
+                let mut note = Note::new(Place::Vault(name), text.as_deref());
+                note.pinned = pinned;
+                note.found = self.has_words(&note.place);
+                self.notes.push(note);
             }
         }
         self.current = open.and_then(|place| self.position(&place));
@@ -1684,6 +2063,8 @@ impl App {
                 self.close_note();
                 self.current = Some(index);
                 self.show_text(place.kind(), &text);
+                self.notes[index].describe(&text);
+                self.file_text = matches!(place, Place::File(_)).then_some(text);
                 if self.reading_photo.is_none() {
                     self.notice = None;
                 }
@@ -1708,10 +2089,12 @@ impl App {
             self.content = text_editor::Content::with_text(body);
             self.formatting = Formatting::default();
         }
+        self.history = History::default();
         self.attached = photos;
         self.pictures.clear();
         self.preview = None;
         self.on_disk = self.note_text();
+        self.file_text = None;
         self.dirty = false;
         self.status = Status::Saved;
     }
@@ -1753,12 +2136,40 @@ impl App {
 
     /// Does what the text field asks. True if the text changed.
     fn perform(&mut self, action: Action) -> bool {
-        if self.part == Kind::Plain {
-            return self.formatting.perform(&mut self.content, action);
+        let before = self.history.starts(&action).then(|| self.moment());
+        let changed = match self.part {
+            Kind::Plain => self.formatting.perform(&mut self.content, action),
+            Kind::Markdown => {
+                let is_edit = action.is_edit();
+                self.content.perform(action);
+                is_edit
+            }
+        };
+        if let Some(before) = before.filter(|_| changed) {
+            self.history.keep(before);
         }
-        let is_edit = action.is_edit();
-        self.content.perform(action);
-        is_edit
+        changed
+    }
+
+    fn moment(&self) -> Moment {
+        Moment {
+            text: self.content.text(),
+            looks: self.formatting.looks.clone(),
+            cursor: self.content.cursor(),
+        }
+    }
+
+    /// Takes the open note one step back, or forward again.
+    fn undo(&mut self, back: bool) -> Task<Message> {
+        if let (Some(index), None) = (self.current, &self.preview)
+            && let Some(then) = self.history.go(back, self.moment())
+        {
+            history::change(&mut self.content, &then.text);
+            self.formatting.looks = then.looks;
+            self.move_cursor(then.cursor);
+            self.edited(index);
+        }
+        operation::focus(NOTE_FIELD)
     }
 
     /// Bookkeeping after the open note's text changed.
@@ -1776,6 +2187,261 @@ impl App {
         };
     }
 
+    /// The words that are searched; empty if there are none.
+    fn searched(&self) -> &str {
+        self.search.trim()
+    }
+
+    /// Finds the notes that have the words.
+    fn search_again(&mut self) {
+        for index in 0..self.notes.len() {
+            self.notes[index].found = self.has_words(&self.notes[index].place);
+        }
+    }
+
+    /// True if a note has the words that are searched, in its name or in what
+    /// it shows, its photos too.
+    // shortcut: every letter typed in the field reads all the files again.
+    // Keep their text in memory if somebody has thousands of notes.
+    fn has_words(&self, place: &Place) -> bool {
+        let words = self.searched();
+        let has = |text: &str| !search::find(text, words).is_empty();
+        let in_photos = |links: &[String]| {
+            let mut captions = links.iter().filter_map(|link| self.caption(place, link));
+            captions.any(|caption| caption.has(words))
+        };
+        if words.is_empty() || storage::given_name(place.path()).is_some_and(|name| has(&name)) {
+            return true;
+        }
+        if self.current_place().as_ref() == Some(place) {
+            return has(&self.content.text()) || in_photos(&self.photo_links());
+        }
+        self.read_note(place).is_ok_and(|text| match place.kind() {
+            Kind::Plain => {
+                let (text, photos) = storage::split_photos(&text, Kind::Plain);
+                has(&rich::from_markdown(text).0) || in_photos(&photos)
+            }
+            Kind::Markdown => has(&text) || in_photos(&storage::photo_links(&text)),
+        })
+    }
+
+    /// The caption of a photo of the note at `place`.
+    fn caption(&self, place: &Place, link: &str) -> Option<&Caption> {
+        let captions = match place {
+            Place::File(_) => &self.captions,
+            Place::Vault(_) => &self.locked_captions,
+        };
+        captions.get(link).filter(|_| self.settings.captions)
+    }
+
+    /// The caption of a photo of the open note, as the user reads it.
+    fn caption_text(&self, link: &str) -> Option<String> {
+        let caption = self.caption(&self.current_place()?, link)?;
+        let things = caption.seen();
+        let mut text: String = caption.text.chars().take(200).collect();
+        if text.len() < caption.text.len() {
+            text.push('…');
+        }
+        let lines = [("caption-things", "things", things), ("caption-text", "text", text)];
+        let lines = lines.into_iter().filter(|(.., value)| !value.is_empty());
+        let lines: Vec<_> = lines.map(|(id, name, value)| t_with(id, &[(name, value)])).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// The captions of locked notes only go in their encrypted file.
+    fn add_captions(&mut self, locked: bool, new: Captions) -> Result<(), String> {
+        if !locked {
+            let captions = storage::change_captions(&self.folder, new);
+            self.captions = captions.map_err(|error| error.to_string())?;
+        } else if let Some(vault) = &mut self.vault {
+            vault.add_captions(new);
+            vault.save()?;
+            self.locked_captions = vault.captions();
+        }
+        Ok(())
+    }
+
+    /// Takes away the captions of photos that are gone from the notes folder.
+    fn tidy_captions(&mut self) {
+        if let Err(error) = self.add_captions(false, Captions::new()) {
+            self.status = Status::Error(error);
+        }
+    }
+
+    /// The web address where the cursor is.
+    fn link_at_cursor(&self) -> Option<String> {
+        let at = self.content.cursor().position;
+        let links = links::find(&editor::line_text(&self.content, at.line)).into_iter();
+        let mut here = links.filter(|(place, _)| (place.start..=place.end).contains(&at.column));
+        here.next().map(|(_, address)| address)
+    }
+
+    /// Puts the cursor after the first words found in the open note, or after
+    /// the next ones; then from the start again.
+    fn go_to_found(&mut self, first: bool) {
+        if self.searched().is_empty() || self.current.is_none() {
+            return;
+        }
+        let found = |line| {
+            let ranges = search::find(&editor::line_text(&self.content, line), self.searched());
+            ranges.into_iter().map(move |range| (line, range.end))
+        };
+        let cursor = self.content.cursor().position;
+        let now = if first { (0, 0) } else { (cursor.line, cursor.column) };
+        let lines = self.content.line_count();
+        let next = (now.0..lines).flat_map(found).find(|place| *place > now);
+        if let Some((line, column)) = next.or_else(|| (0..lines).flat_map(found).next()) {
+            self.move_cursor(text_editor::Cursor {
+                position: text_editor::Position { line, column },
+                selection: None,
+            });
+        }
+    }
+
+    fn move_cursor(&mut self, cursor: text_editor::Cursor) {
+        // Otherwise `move_to` goes on from the old selection.
+        self.perform(Action::Move(text_editor::Motion::Home));
+        self.content.move_to(cursor);
+        if self.part == Kind::Plain {
+            self.formatting.moved(&self.content);
+        }
+    }
+
+    /// What the file of the open note has in it, if another program changed it
+    /// since the app read or wrote it.
+    fn changed_outside(&self) -> std::io::Result<Option<String>> {
+        let (Some(Place::File(path)), Some(known)) = (self.current_place(), &self.file_text) else {
+            return Ok(None);
+        };
+        match storage::read(&path) {
+            Ok(text) => Ok((text != *known).then_some(text)),
+            // Deleted or moved: what is in the app is all that is left.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Which files are pinned, as the disk says.
+    fn read_pins(&mut self) {
+        if let Ok(names) = storage::read_pinned(&self.folder) {
+            for note in &mut self.notes {
+                if let Place::File(path) = &note.place {
+                    note.pinned = names.contains(&file_name(path));
+                }
+            }
+            self.pins = self.pinned_files();
+        }
+    }
+
+    fn pinned_files(&self) -> BTreeSet<String> {
+        let pinned = self.notes.iter().filter(|note| note.pinned);
+        let files = pinned.filter_map(|note| match &note.place {
+            Place::File(path) => Some(file_name(path)),
+            Place::Vault(_) => None,
+        });
+        files.collect()
+    }
+
+    /// Writes which files are pinned if that changed: a pinned note may have
+    /// another name now, or be locked or gone.
+    fn save_pins(&mut self) {
+        let pins = self.pinned_files();
+        if pins != self.pins {
+            if let Err(error) = storage::save_pinned(&self.folder, &pins) {
+                self.status = Status::Error(error.to_string());
+            }
+            self.pins = pins;
+        }
+    }
+
+    fn toggle_pin(&mut self, note: &Place) -> Result<(), String> {
+        let Some(index) = self.position(note) else {
+            return Ok(());
+        };
+        let pinned = !self.notes[index].pinned;
+        if let Place::Vault(name) = note {
+            // On a copy: if this fails, the notes can still be saved.
+            let mut vault = self.vault.clone().ok_or_else(|| t("note-is-locked"))?;
+            vault.pin(name, pinned);
+            vault.save()?;
+            self.vault = Some(vault);
+        }
+        self.notes[index].pinned = pinned;
+        Ok(())
+    }
+
+    /// Looks at the folder again: lists the files that other programs added,
+    /// not those they took away, and shows the open note as it is now.
+    fn look_again(&mut self) -> Task<Message> {
+        let open = self.current_place();
+        if let Ok(paths) = storage::list_notes(&self.folder) {
+            let listed: HashSet<Place> = self.notes.iter().map(|note| note.place.clone()).collect();
+            let there: HashSet<Place> = paths.iter().cloned().map(Place::File).collect();
+            self.notes.retain(|note| {
+                note.locked() || there.contains(&note.place) || Some(&note.place) == open.as_ref()
+            });
+            let new = paths.into_iter().map(Place::File).filter(|place| !listed.contains(place));
+            // The one changed last goes first.
+            for place in new.collect::<Vec<_>>().into_iter().rev() {
+                let text = self.read_note(&place).ok();
+                let mut note = Note::new(place, text.as_deref());
+                note.found = self.has_words(&note.place);
+                self.notes.insert(0, note);
+            }
+            self.current = open.and_then(|place| self.position(&place));
+            self.read_pins();
+            self.tidy_captions();
+        }
+        // With something to save, `save` takes care of both.
+        if !self.dirty
+            && let (Some(index), Ok(Some(text))) = (self.current, self.changed_outside())
+        {
+            let preview = self.preview.is_some();
+            self.reload(&text);
+            self.notes[index].describe(&text);
+            self.file_text = Some(text);
+            if self.reading_photo.is_none() {
+                self.notice = Some(t("changed-outside"));
+            }
+            if preview {
+                return self.update(Message::ShowPreview(true));
+            }
+        }
+        self.load_pictures()
+    }
+
+    /// Another program changed the file of the open note while the user was
+    /// writing in it: that file stays as it is, and the note goes on in a new
+    /// one, so nobody loses anything.
+    fn save_apart(&mut self, index: usize, text: String, theirs: &str) -> bool {
+        let old = self.notes[index].place.clone();
+        let base = storage::display_name(old.path());
+        let path = storage::new_note_path(&self.folder, &base, old.kind());
+        if let Err(error) = storage::save(&path, &text) {
+            self.status = Status::Error(error.to_string());
+            return false;
+        }
+        let new = Place::File(path);
+        if self.reading_photo.as_ref() == Some(&old) {
+            self.reading_photo = Some(new.clone());
+        }
+        self.notes[index].place = new;
+        self.notes.insert(index + 1, Note::new(old, Some(theirs)));
+        self.notice = Some(t("saved-apart"));
+        self.written(text);
+        true
+    }
+
+    /// The open note is on the disk with this text.
+    fn written(&mut self, text: String) {
+        let file = self.current_place().is_some_and(|place| matches!(place, Place::File(_)));
+        self.file_text = file.then(|| text.clone());
+        self.on_disk = text;
+        self.dirty = false;
+        self.close_requested = false;
+        self.status = Status::Saved;
+    }
+
     /// Writes the open note if it has unsaved changes; a locked note goes in
     /// the vault. False if that failed.
     fn save(&mut self) -> bool {
@@ -1784,12 +2450,21 @@ impl App {
         };
         let place = self.notes[index].place.clone();
         let text = self.note_text();
+        let theirs = match self.changed_outside() {
+            // Not text any more.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Some(String::new()),
+            Err(error) => {
+                self.status = Status::Error(error.to_string());
+                return false;
+            }
+            Ok(theirs) => theirs.filter(|theirs| *theirs != text),
+        };
+        if let Some(theirs) = theirs {
+            return self.save_apart(index, text, &theirs);
+        }
         match self.write(&place, &text) {
             Ok(()) => {
-                self.on_disk = text;
-                self.dirty = false;
-                self.close_requested = false;
-                self.status = Status::Saved;
+                self.written(text);
                 true
             }
             Err(error) => {
@@ -1897,6 +2572,7 @@ impl App {
             return self.current_place();
         }
         self.reload(text);
+        self.file_text = matches!(place, Place::File(_)).then(|| text.to_owned());
         Some(place.clone())
     }
 
@@ -1904,6 +2580,7 @@ impl App {
     /// a copy of `self.vault`, which stays as it was if this fails.
     fn lock(&mut self, index: usize, mut vault: Vault) {
         let note = &self.notes[index];
+        let pinned = note.pinned;
         let path = note.place.path().to_path_buf();
         // Read from disk again: what gets deleted is what was encrypted.
         let read = storage::read(&path).and_then(|text| {
@@ -1916,6 +2593,7 @@ impl App {
             .and_then(|(text, links, photos)| {
                 let name = storage::display_name(&path);
                 let name = vault.add_note(&name, note.kind(), &text, photos)?;
+                vault.pin(&name, pinned);
                 vault.save()?;
                 Ok((name, links))
             });
@@ -1934,6 +2612,7 @@ impl App {
         self.has_vault = true;
         self.vault = Some(vault);
         self.list_locked(open);
+        self.tidy_captions();
         match removed {
             Ok(()) => self.notice = Some(t("note-locked")),
             Err(error) => {
@@ -1946,6 +2625,7 @@ impl App {
     /// is a copy of `self.vault`, as in `lock`.
     fn remove_lock(&mut self, index: usize, mut vault: Vault) {
         let place = &self.notes[index].place;
+        let pinned = self.notes[index].pinned;
         let name = place.path().to_string_lossy().into_owned();
         let base = storage::display_name(place.path());
         let path = storage::new_note_path(&self.folder, &base, place.kind());
@@ -1971,6 +2651,7 @@ impl App {
                 let place = Place::File(path);
                 let open = self.moved(index, &place, &text);
                 self.notes.insert(0, Note::new(place, Some(&text)));
+                self.notes[0].pinned = pinned;
                 self.list_locked(open);
                 self.notice = Some(t("note-unlocked"));
             }
@@ -2001,12 +2682,13 @@ impl App {
         Ok(())
     }
 
-    /// Deletes a note with its photos.
+    /// Puts a note in the trash with its photos. A locked one is deleted: in
+    /// the trash everybody could read it.
     fn delete_note(&mut self, note: &Place) {
         let deleted = match note {
             Place::File(path) => {
                 let links = storage::photo_links(&self.read_note(note).unwrap_or_default());
-                storage::remove_note(&self.folder, path, &links).map_err(|error| error.to_string())
+                storage::trash_note(&self.folder, path, &links).map_err(|error| error.to_string())
             }
             Place::Vault(name) => self.vault.clone().map_or(Ok(()), |mut vault| {
                 vault.remove_note(name);
@@ -2021,6 +2703,7 @@ impl App {
             }
             self.notes.retain(|other| other.place != *note);
             self.list_locked(open);
+            self.tidy_captions();
         }
         if let Err(error) = deleted {
             self.status = Status::Error(error);
@@ -2163,14 +2846,52 @@ impl App {
         )
     }
 
+    /// Photos picked, pasted or dropped: asks what to do with them. Those
+    /// dropped together come one at a time.
+    fn add_photos(&mut self, mut photos: Vec<Photo>) -> Task<Message> {
+        if self.reading_photo.is_some()
+            || !matches!(self.modal, Modal::None | Modal::PhotoChoice(_))
+        {
+            return Task::none();
+        }
+        photos.retain(|photo| {
+            PHOTO_TYPES.contains(&storage::photo_extension(photo.path()).as_str())
+        });
+        if self.current.is_none() || photos.is_empty() {
+            let why = if self.current.is_none() { "no-note-open" } else { "not-a-photo" };
+            self.notice = Some(t(why));
+            return Task::none();
+        }
+        self.notice = None;
+        // They go in the text, not in its preview.
+        self.preview = None;
+        if cfg!(not(feature = "ocr")) {
+            return self.insert_photos(&photos);
+        }
+        match &mut self.modal {
+            Modal::PhotoChoice(others) => others.append(&mut photos),
+            _ => self.modal = Modal::PhotoChoice(photos),
+        }
+        Task::none()
+    }
+
+    fn insert_photos(&mut self, photos: &[Photo]) -> Task<Message> {
+        let Some(index) = self.current else {
+            return Task::none();
+        };
+        let photos = photos.iter().map(|photo| self.insert_photo(index, photo));
+        let inserted = Task::batch(photos.collect::<Vec<_>>());
+        Task::batch([inserted, self.describe_next()])
+    }
+
     /// Copies the photo next to the note (in the vault for a locked one) and
     /// puts it in the note: under a plain one, in Markdown at the cursor.
-    fn insert_photo(&mut self, index: usize, source: &Path) -> Task<Message> {
+    fn insert_photo(&mut self, index: usize, photo: &Photo) -> Task<Message> {
         let imported = match (&self.notes[index].place, &mut self.vault) {
             (Place::File(_), _) => {
-                storage::import_photo(&self.folder, source).map_err(|error| error.to_string())
+                storage::import_photo(&self.folder, photo).map_err(|error| error.to_string())
             }
-            (Place::Vault(_), Some(vault)) => vault.add_photo(source),
+            (Place::Vault(_), Some(vault)) => vault.add_photo(photo),
             (Place::Vault(_), None) => Err(t("note-is-locked")),
         };
         match imported {
@@ -2186,8 +2907,8 @@ impl App {
         self.load_pictures()
     }
 
-    /// Deletes the photo just taken out of the open note, unless another note
-    /// uses it.
+    /// Puts in the trash the photo just taken out of the open note, unless
+    /// another note uses it; that of a locked note is deleted.
     fn delete_photo(&mut self, link: &str) -> Result<(), String> {
         match (self.current_place(), &self.vault) {
             (Some(Place::Vault(_)), Some(vault)) => {
@@ -2203,9 +2924,9 @@ impl App {
             {
                 let photo = self.folder.join(link);
                 if photo.exists() {
-                    storage::delete(&photo).map_err(|error| error.to_string())?;
+                    trash::put(&[photo]).map_err(|error| error.to_string())?;
                 }
-                Ok(())
+                self.add_captions(false, Captions::new())
             }
             _ => Ok(()),
         }
@@ -2258,19 +2979,19 @@ impl App {
         }
     }
 
-    /// Reads the text in a photo into the open note, asking first if the
+    /// Reads the text in the photos into the open note, asking first if the
     /// model still has to be downloaded.
     #[cfg(feature = "ocr")]
-    fn read_photo(&mut self, source: PathBuf) -> Task<Message> {
+    fn read_photos(&mut self, photos: Vec<Photo>) -> Task<Message> {
         if !ocr::models_ready(self.settings.ocr_model) {
-            self.modal = Modal::ConfirmDownload(source);
+            self.modal = Modal::ConfirmDownload(photos);
             return Task::none();
         }
-        self.start_reading(source)
+        self.start_reading(photos)
     }
 
     #[cfg(feature = "ocr")]
-    fn start_reading(&mut self, source: PathBuf) -> Task<Message> {
+    fn start_reading(&mut self, photos: Vec<Photo>) -> Task<Message> {
         let Some(note) = self.current_place() else {
             return Task::none();
         };
@@ -2285,7 +3006,10 @@ impl App {
             )
         });
         Task::perform(
-            blocking(move || ocr::read_text(&source, model)),
+            blocking(move || {
+                let texts = photos.iter().map(|photo| ocr::read_text(photo, model));
+                Ok(texts.collect::<Result<Vec<_>, _>>()?.join("\n"))
+            }),
             Message::PhotoRead,
         )
     }
@@ -2311,14 +3035,82 @@ impl App {
         });
     }
 
+    /// Downloads what the captions need, then makes them.
+    #[cfg(feature = "ocr")]
+    fn download_for_captions(&mut self) -> Task<Message> {
+        let model = self.settings.ocr_model;
+        if !self.settings.captions || vision::ready() && ocr::models_ready(model) {
+            return self.describe_next();
+        }
+        self.downloading = true;
+        let download = move || vision::download().and_then(|()| ocr::download(model));
+        Task::perform(blocking(download), Message::ModelDownloaded)
+    }
+
+    /// Makes in the background the caption of a photo that has none, one at a
+    /// time: `Described` goes on with the next.
+    #[cfg(feature = "ocr")]
+    fn describe_next(&mut self) -> Task<Message> {
+        if !self.settings.captions || self.describing {
+            return Task::none();
+        }
+        let new = |captions: &Captions, link: &str, stamp: &str| {
+            PHOTO_TYPES.contains(&storage::photo_extension(Path::new(link)).as_str())
+                && captions.get(link).is_none_or(|caption| caption.stamp != stamp)
+        };
+        let files = storage::list_photos(&self.folder).into_iter();
+        let files = files.filter(|(link, stamp)| new(&self.captions, link, stamp));
+        let locked = self.vault.iter().flat_map(Vault::photos);
+        let locked = locked.map(|(link, size)| (link.to_owned(), size.to_string()));
+        let locked = locked.filter(|(link, stamp)| new(&self.locked_captions, link, stamp));
+        let photos = files.map(|photo| (false, photo)).chain(locked.map(|photo| (true, photo)));
+        let photos: Vec<_> = photos.collect();
+        self.photos_left = photos.len();
+
+        let model = self.settings.ocr_model;
+        let ready = vision::ready() && ocr::models_ready(model);
+        let Some((locked, (link, stamp))) = photos.into_iter().next().filter(|_| ready) else {
+            return Task::none();
+        };
+        let photo = match &self.vault {
+            Some(vault) if locked => Photo::Copied(vault.get(&link).unwrap_or_default().into()),
+            _ => Photo::File(self.folder.join(&link)),
+        };
+        self.describing = true;
+        let describe = move || Ok(Caption { stamp, ..vision::describe(&photo, model)? });
+        let described = move |caption| Message::Described { locked, link, caption };
+        Task::perform(blocking(describe), described)
+    }
+
+    #[cfg(feature = "ocr")]
+    fn delete_caption_model(&mut self) {
+        self.notice = Some(match vision::delete() {
+            Ok(()) => t("model-deleted"),
+            Err(error) => format!("{}: {error}", t("error")),
+        });
+    }
+
     // Without the `ocr` feature there is nothing to read photos with.
     #[cfg(not(feature = "ocr"))]
-    fn read_photo(&mut self, _source: PathBuf) -> Task<Message> {
+    fn download_for_captions(&mut self) -> Task<Message> {
         Task::none()
     }
 
     #[cfg(not(feature = "ocr"))]
-    fn start_reading(&mut self, _source: PathBuf) -> Task<Message> {
+    fn describe_next(&mut self) -> Task<Message> {
+        Task::none()
+    }
+
+    #[cfg(not(feature = "ocr"))]
+    fn delete_caption_model(&mut self) {}
+
+    #[cfg(not(feature = "ocr"))]
+    fn read_photos(&mut self, _photos: Vec<Photo>) -> Task<Message> {
+        Task::none()
+    }
+
+    #[cfg(not(feature = "ocr"))]
+    fn start_reading(&mut self, _photos: Vec<Photo>) -> Task<Message> {
         Task::none()
     }
 
@@ -2342,6 +3134,18 @@ fn confirmed(typed: &str) -> bool {
     typed.trim().to_lowercase() == t("delete-word").to_lowercase()
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// How the settings write a time; 0 is never.
+fn minutes(count: u64) -> String {
+    match count {
+        0 => t("never"),
+        _ => t_with("minutes", &[("count", count.to_string())]),
+    }
+}
+
 /// How `SECRET_KEYS` writes a key.
 fn secret_key(key: &keyboard::Key) -> Option<char> {
     use keyboard::key::Named;
@@ -2355,9 +3159,17 @@ fn secret_key(key: &keyboard::Key) -> Option<char> {
     }
 }
 
-/// Draws the preview: the Markdown, with the note's photos in place.
+/// Gives the window a size for the screen it's on.
+fn fit(id: window::Id) -> Task<Message> {
+    let screen = window::monitor_size(id);
+    screen.and_then(move |screen| window::resize(id, frame::first_size(screen)))
+}
+
+/// Draws the preview: the Markdown, with the note's photos in place. Their
+/// caption shows when the pointer rests on them.
 struct NoteViewer<'a> {
     photos: &'a HashMap<String, Picture>,
+    app: &'a App,
 }
 
 impl<'a> markdown::Viewer<'a, Message> for NoteViewer<'a> {
@@ -2398,6 +3210,10 @@ impl<'a> markdown::Viewer<'a, Message> for NoteViewer<'a> {
             Some(photo) => image(photo.big.clone()).into(),
             None => hint_text(t("loading-photo")),
         };
+        let photo = match self.app.caption_text(url) {
+            Some(caption) => hint_over(photo, caption),
+            None => photo,
+        };
         // The parser puts here also the text before the photo, if there is no
         // empty line between them.
         if alt.spans(settings.style).is_empty() {
@@ -2415,20 +3231,28 @@ fn model_title(model: OcrModel) -> String {
     format!("{}{}", name[..1].to_uppercase(), &name[1..])
 }
 
-/// Ctrl+B, Ctrl+I and Ctrl+E (code) while writing; every other key works as
-/// usual.
+/// Ctrl+B, Ctrl+I, Ctrl+E (code), Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z (redo) and
+/// Ctrl+V for photos while writing; every other key works as usual.
 fn shortcuts(press: KeyPress) -> Option<Binding<Message>> {
     if press.modifiers.command()
         && let keyboard::Key::Character(c) = press.key.as_ref()
     {
-        let tool = match c.to_lowercase().as_str() {
-            "b" => Some(Tool::Bold),
-            "i" => Some(Tool::Italic),
-            "e" => Some(Tool::Code),
+        // In another field Ctrl+Z isn't about the note.
+        let writing = matches!(press.status, FieldStatus::Focused { .. });
+        let message = match c.to_lowercase().as_str() {
+            "b" => Some(Message::Format(Tool::Bold)),
+            "i" => Some(Message::Format(Tool::Italic)),
+            "e" => Some(Message::Format(Tool::Code)),
+            "z" if writing && press.modifiers.shift() => Some(Message::Redo),
+            "z" if writing => Some(Message::Undo),
+            "y" if writing => Some(Message::Redo),
+            "v" if writing && !press.modifiers.alt() && clipboard::has_photos() => {
+                Some(Message::Paste)
+            }
             _ => None,
         };
-        if let Some(tool) = tool {
-            return Some(Binding::Custom(Message::Format(tool)));
+        if let Some(message) = message {
+            return Some(Binding::Custom(message));
         }
     }
     Binding::from_key_press(press)
@@ -2460,7 +3284,7 @@ fn row_id(index: usize) -> iced::widget::Id {
 fn note_row<'a>(index: usize, note: &Note, selected: bool) -> Element<'a, Message> {
     let mut title = row![].spacing(6).align_y(Alignment::Center);
     if note.locked() {
-        title = title.push(icon(icons::LOCK).size(12).color(style::MUTED));
+        title = title.push(icon(icons::LOCK).size(12).style(style::muted_text));
     }
     title = title.push(
         text(note.label())
@@ -2473,7 +3297,7 @@ fn note_row<'a>(index: usize, note: &Note, selected: bool) -> Element<'a, Messag
         lines = lines.push(
             text(line.clone())
                 .size(12)
-                .color(style::MUTED)
+                .style(style::muted_text)
                 .wrapping(text::Wrapping::None),
         );
     }
@@ -2533,6 +3357,12 @@ fn icon_button<'a>(
     hinted(button, hint)
 }
 
+/// `content` with its `hint` next to the pointer.
+fn hint_over<'a>(content: Element<'a, Message>, hint: String) -> Element<'a, Message> {
+    let hint = container(text(hint).size(12)).max_width(360).padding([5, 8]);
+    tooltip(content, hint.style(style::tooltip), tooltip::Position::FollowCursor).into()
+}
+
 /// A button whose `hint` shows when the pointer rests on it.
 fn hinted<'a>(button: button::Button<'a, Message>, hint: String) -> Element<'a, Message> {
     tooltip(
@@ -2583,6 +3413,23 @@ fn form<'a>(title: &str) -> iced::widget::Column<'a, Message> {
     column![text(t(title)).font(style::SEMIBOLD).size(18)].spacing(14)
 }
 
+/// A line of the settings, with the list of its values.
+fn choice_row<'a>(
+    title: &str,
+    values: Vec<String>,
+    chosen: String,
+    message: fn(String) -> Message,
+) -> Element<'a, Message> {
+    let list = pick_list(values, Some(chosen), message)
+        .text_size(14)
+        .padding([7, 12])
+        .style(style::choice)
+        .menu_style(style::choices);
+    row![text(t(title)).font(style::SEMIBOLD).size(14).width(Fill), list]
+        .align_y(Alignment::Center)
+        .into()
+}
+
 fn section<'a>(title: String) -> Element<'a, Message> {
     container(text(title).font(style::SEMIBOLD).size(14))
         .padding(iced::padding::top(6))
@@ -2592,7 +3439,7 @@ fn section<'a>(title: String) -> Element<'a, Message> {
 fn hint_text<'a>(hint: String) -> Element<'a, Message> {
     text(hint)
         .size(13)
-        .color(style::MUTED)
+        .style(style::muted_text)
         .wrapping(text::Wrapping::WordOrGlyph)
         .into()
 }
@@ -2636,7 +3483,7 @@ fn form_buttons<'a>(submit: &str, busy: bool, message: Message) -> Element<'a, M
 
 fn error_text(error: &Option<String>) -> Option<Element<'_, Message>> {
     let error = error.as_ref()?;
-    Some(text(error).size(13).color(style::DANGER).into())
+    Some(text(error).size(13).style(style::danger_text).into())
 }
 
 /// A file dialog that belongs to the window of the app, and stays in front of it.
@@ -2653,6 +3500,12 @@ async fn pick_photo(dialog: rfd::AsyncFileDialog) -> Option<PathBuf> {
         .pick_file()
         .await
         .map(|file| file.path().to_path_buf())
+}
+
+/// Asks the user where to put a copy of all the notes.
+async fn pick_backup_place(dialog: rfd::AsyncFileDialog) -> Option<PathBuf> {
+    let folder = dialog.set_title(t("pick-backup-place")).pick_folder().await?;
+    Some(folder.path().to_path_buf())
 }
 
 /// Asks the user for the files of a font, and copies them into `folder`.

@@ -45,6 +45,11 @@ pub fn choose(language: &str) {
     }
 }
 
+/// The place of the language that shows among all of them.
+pub fn current() -> usize {
+    CURRENT.load(Ordering::Relaxed)
+}
+
 /// The text for `id` in all the languages.
 pub fn everywhere(id: &str) -> impl Iterator<Item = String> {
     (0..LOCALES.len()).map(move |i| translated(i, id, &FluentArgs::new()).unwrap_or_default())

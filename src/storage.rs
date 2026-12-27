@@ -4,14 +4,16 @@
 //! `Shopping.note.md` is a plain note. Locked notes are in an encrypted file
 //! instead (see `vault`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
-use crate::{i18n, rich};
+use crate::captions::{self, Captions};
+use crate::photos::Photo;
+use crate::{i18n, rich, trash};
 
 /// `Documents/OpenScribble`, or `~/OpenScribble` if the system has no
 /// Documents folder.
@@ -99,6 +101,64 @@ pub fn list_notes(folder: &Path) -> io::Result<Vec<PathBuf>> {
         .collect();
     notes.sort_by(|a, b| b.0.cmp(&a.0));
     Ok(notes.into_iter().map(|(_, path)| path).collect())
+}
+
+/// In the notes folder, so it goes where they go: the names of the files of
+/// the pinned notes, one per line.
+const PINNED: &str = ".pinned";
+
+pub fn read_pinned(folder: &Path) -> io::Result<BTreeSet<String>> {
+    match fs::read_to_string(folder.join(PINNED)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        names => Ok(names?.lines().map(str::to_owned).collect()),
+    }
+}
+
+pub fn save_pinned(folder: &Path, names: &BTreeSet<String>) -> io::Result<()> {
+    let lines: String = names.iter().map(|name| format!("{name}\n")).collect();
+    write_atomic(&folder.join(PINNED), lines.as_bytes())
+}
+
+/// Likewise: the captions of the photos.
+const CAPTIONS: &str = ".captions";
+
+/// Changes the captions of the photos in `folder` and gives them back, without
+/// those of photos that are gone: what was in a photo goes away with it.
+pub fn change_captions(folder: &Path, new: Captions) -> io::Result<Captions> {
+    let file = folder.join(CAPTIONS);
+    let old = match fs::read(&file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        bytes => bytes?,
+    };
+    // As they are there: another window of the app may have added some.
+    let mut captions = captions::read(&String::from_utf8_lossy(&old));
+    captions.extend(new);
+    captions.retain(|link, _| folder.join(link).exists());
+    let text = captions::write(&captions);
+    if text.as_bytes() != old {
+        write_atomic(&file, text.as_bytes())?;
+    }
+    Ok(captions)
+}
+
+/// All the photos in `folder`, the newest first: the link of each, and what
+/// changes if another photo takes its place.
+#[cfg(feature = "ocr")]
+pub fn list_photos(folder: &Path) -> Vec<(String, String)> {
+    let files = fs::read_dir(folder.join("photos")).into_iter().flatten().flatten();
+    let mut photos: Vec<_> = files
+        .filter_map(|file| {
+            let data = file.metadata().ok().filter(fs::Metadata::is_file)?;
+            let time = data.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+            let link = format!("photos/{}", file.file_name().to_str()?);
+            // Its caption wouldn't fit on a line.
+            let usual = !link.contains(char::is_control);
+            usual.then_some((time.as_secs(), link, data.len()))
+        })
+        .collect();
+    photos.sort_by(|a, b| b.cmp(a));
+    let photo = |(time, link, size)| (link, format!("{size} {time}"));
+    photos.into_iter().map(photo).collect()
 }
 
 /// The Markdown of a note. Fails if it isn't UTF-8: shown with its odd bytes
@@ -337,9 +397,10 @@ pub fn unused_photo_path(folder: &Path, stem: &str, ext: &str) -> io::Result<(Pa
 
 /// Copies a photo into `<folder>/photos/` under a plain, unused file name.
 /// Returns the link to put in the note (`photos/name.jpg`).
-pub fn import_photo(folder: &Path, source: &Path) -> io::Result<String> {
+pub fn import_photo(folder: &Path, photo: &Photo) -> io::Result<String> {
+    let source = photo.path();
     let (copy, link) = unused_photo_path(folder, &photo_stem(source), &photo_extension(source))?;
-    fs::copy(source, &copy)?;
+    fs::write(&copy, photo.read()?)?;
     Ok(link)
 }
 
@@ -442,19 +503,31 @@ pub fn delete(file: &Path) -> io::Result<()> {
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", file.display())))
 }
 
-/// Deletes a note and the photos behind `links`, except those that other
-/// notes use, and the text that a crash in the middle of a save may have left.
-/// Tries every file, then reports the first that is still there.
+/// Deletes for ever a note and the photos behind `links`, except those that
+/// other notes use, and the text that a crash in the middle of a save may have
+/// left. Tries every file, then reports the first that is still there.
 pub fn remove_note(folder: &Path, note: &Path, links: &[String]) -> io::Result<()> {
-    let photos = links
-        .iter()
-        .filter(|link| !photo_used_elsewhere(folder, link, note))
-        .map(|link| folder.join(link));
-    let others = photos.chain([temporary(note)]).filter(|file| file.exists());
+    let others = photos_of(folder, note, links).chain([temporary(note)]);
     std::iter::once(note.to_path_buf())
-        .chain(others)
+        .chain(others.filter(|file| file.exists()))
         .map(|file| delete(&file))
         .fold(Ok(()), |first, result| first.and(result))
+}
+
+/// Moves the same files to the trash.
+pub fn trash_note(folder: &Path, note: &Path, links: &[String]) -> io::Result<()> {
+    let files = std::iter::once(note.to_path_buf()).chain(photos_of(folder, note, links));
+    trash::put(&files.filter(|file| file.exists()).collect::<Vec<_>>())?;
+    let left = temporary(note);
+    if left.exists() { delete(&left) } else { Ok(()) }
+}
+
+/// The photos behind `links` that no note but this one uses.
+fn photos_of(folder: &Path, note: &Path, links: &[String]) -> impl Iterator<Item = PathBuf> {
+    links
+        .iter()
+        .filter(move |link| !photo_used_elsewhere(folder, link, note))
+        .map(move |link| folder.join(link))
 }
 
 /// A note's text without its photos, and their links. In a plain note they are

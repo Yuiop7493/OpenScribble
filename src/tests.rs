@@ -133,7 +133,7 @@ fn assert_nothing_in_plain_sight(folder: &Path, secrets: &[&str]) {
 
 /// The window, as the app draws it now.
 fn screen(app: &App) -> Simulator<'_, Message> {
-    Simulator::with_size(app_settings(), window_settings().size, app.view())
+    Simulator::with_size(app_settings(), window_settings(None).size, app.view())
 }
 
 fn shows(app: &App, text: &str) -> bool {
@@ -237,7 +237,7 @@ fn save_picture(ui: &mut Simulator<'_, Message>, path: &Path) -> PathBuf {
     let file = PathBuf::from(format!("{}-tiny-skia.png", path.display()));
     // iced only writes the picture if none exists.
     let _ = std::fs::remove_file(&file);
-    let picture = ui.snapshot(&style::THEME).unwrap();
+    let picture = ui.snapshot(&style::theme(false)).unwrap();
     assert!(picture.matches_image(path).unwrap());
     file
 }
@@ -265,7 +265,7 @@ fn changes_are_saved_in_time() {
     assert!(!app.dirty);
 
     // The window doesn't close by itself, or the last words would be lost.
-    assert!(!window_settings().exit_on_close_request);
+    assert!(!window_settings(None).exit_on_close_request);
     type_text(&mut app, " you");
     let _ = app.update(Message::CloseRequested);
     assert_eq!(on_disk(), "# Hello you");
@@ -408,9 +408,11 @@ fn plain_notes_are_formatted_with_the_buttons() {
     // Opened again it looks the same, and not like plain text.
     let mut again = restart(&folder);
     assert_eq!(again.content.text(), text);
+    // One has something to undo, the other doesn't.
+    app.history = History::default();
     let saved = folder.join("formatting");
     let same = |app: &App| {
-        let picture = screen(app).snapshot(&style::THEME).unwrap();
+        let picture = screen(app).snapshot(&style::theme(false)).unwrap();
         picture.matches_hash(&saved).unwrap()
     };
     assert!(same(&app) && same(&again));
@@ -422,7 +424,7 @@ fn plain_notes_are_formatted_with_the_buttons() {
     }
 
     // In the smallest window the toolbar still fits, on one line.
-    let size = window_settings().min_size.unwrap();
+    let size = window_settings(None).min_size.unwrap();
     let mut ui = Simulator::<Message>::with_size(app_settings(), size, app.view());
     let last = ui.find(t("add-photo")).unwrap().bounds();
     assert!(last.x + last.width < size.width && last.height < 20.0, "{last:?}");
@@ -442,7 +444,7 @@ fn plain_notes_are_formatted_with_the_buttons() {
 fn long_notes_leave_the_margins_empty() {
     let (folder, mut app) = test_app("long");
     let text = format!("{}{}", "(gÀ|\n".repeat(99), "W".repeat(999));
-    let background = style::BACKGROUND.into_rgba8();
+    let background = style::DARK.background.into_rgba8();
     for kind in [Kind::Plain, Kind::Markdown] {
         new_note(&mut app, kind);
         let paste = Edit::Paste(Arc::new(text.clone()));
@@ -572,7 +574,7 @@ fn the_menu_of_a_note_exports_locks_and_deletes_it() {
     let messages: Vec<Message> = ui.into_messages().collect();
     menu_found(&mut app, messages);
     let last = screen(&app).find(t("delete")).unwrap().bounds();
-    assert!((95.0..155.0).contains(&(last.y - dots.y)), "{dots:?} {last:?}");
+    assert!((130.0..190.0).contains(&(last.y - dots.y)), "{dots:?} {last:?}");
     click_at(&mut app, 700.0, 300.0);
     assert!(matches!(app.modal, Modal::None));
 
@@ -735,7 +737,7 @@ fn formatting_buttons_and_preview_when_clicked() {
     type_text(&mut app, "- [ ] send the *photos*");
     snapshot(&app, "2-note");
     // In the smallest window the toolbar still fits, on one line.
-    let size = window_settings().min_size.unwrap();
+    let size = window_settings(None).min_size.unwrap();
     let mut ui = Simulator::<Message>::with_size(app_settings(), size, app.view());
     let last = ui.find(t("preview")).unwrap().bounds();
     assert!(last.x + last.width < size.width && last.height < 20.0, "{last:?}");
@@ -750,7 +752,7 @@ fn formatting_buttons_and_preview_when_clicked() {
     // picture changes.
     let saved = folder.join("preview");
     let same = |app: &App| {
-        let picture = screen(app).snapshot(&style::THEME).unwrap();
+        let picture = screen(app).snapshot(&style::theme(false)).unwrap();
         picture.matches_hash(&saved).unwrap()
     };
     assert!(same(&app), "the first picture is only saved");
@@ -1216,5 +1218,713 @@ fn settings_cover_the_note() {
 
     click(&mut app, &t("close"));
     assert!(matches!(app.modal, Modal::None));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The copy has everything, up to the last word typed, and opens as it is.
+#[test]
+fn all_notes_are_copied_in_a_backup() {
+    let (folder, mut app) = test_app("backup");
+    let photo = Path::new("tests/fixtures/ocr-photo.jpg");
+    new_note(&mut app, Kind::Plain);
+    type_text(&mut app, "Diary");
+    insert_photo(&mut app, photo);
+    toggle_lock(&mut app);
+    choose_password(&mut app, "password 123");
+    new_note(&mut app, Kind::Markdown);
+    type_text(&mut app, "Trip");
+    insert_photo(&mut app, photo);
+    let trip = app.current_place().unwrap();
+    let _ = app.update(Message::TogglePin(trip.clone()));
+    // An old date, that the copy keeps, and a save cut short, that isn't in it.
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let list = app.folder.join("list.txt");
+    std::fs::write(&list, "milk").unwrap();
+    let file = std::fs::File::options().write(true).open(&list).unwrap();
+    file.set_modified(old).unwrap();
+    std::fs::write(app.folder.join(".x.md.tmp"), "").unwrap();
+    std::fs::create_dir_all(app.folder.join(".openscribble")).unwrap();
+    std::fs::write(app.folder.join(".openscribble/key.age"), "key").unwrap();
+    type_text(&mut app, " to Rome");
+    assert!(app.dirty);
+
+    let _ = app.update(Message::ShowSettings);
+    assert!(shows(&app, &t("backup")));
+    let _ = app.update(Message::BackupTo(None));
+    assert!(matches!(app.modal, Modal::Settings { .. }));
+    // Even in the notes folder itself.
+    let place = app.folder.clone();
+    let _ = app.update(Message::BackupTo(Some(place.clone())));
+    assert!(matches!(app.modal, Modal::None) && !app.dirty);
+    assert!(shows(&app, &t("backup-working")));
+    let make = || backup::make(&app.folder, &app.vault_file, &place);
+    let copies = [make().unwrap(), make().unwrap()];
+    assert_ne!(copies[0], copies[1]);
+    let _ = app.update(Message::BackupMade(Ok(copies[1].clone())));
+    let path = copies[1].display().to_string();
+    assert!(shows(&app, &t_with("backup-done", &[("path", path)])));
+
+    for copy in &copies {
+        let notes = copy.join("notes");
+        assert!(!copy.join("INCOMPLETE").exists() && !notes.join(".x.md.tmp").exists());
+        assert!(!notes.join("OpenScribble backup").exists());
+        assert!(notes.join(".openscribble/key.age").exists());
+        let date = std::fs::metadata(notes.join("list.txt")).unwrap().modified();
+        assert_eq!(date.unwrap(), old);
+        let mut app = restart(copy);
+        assert_eq!(app.notes.len(), 2);
+        let trip = app.position(&Place::File(notes.join(trip.path().file_name().unwrap())));
+        let _ = app.update(Message::Select(trip.unwrap()));
+        assert!(app.note_text().contains("Trip") && app.note_text().contains(" to Rome"));
+        assert!(notes.join(&app.photo_links()[0]).exists());
+        assert_eq!(app.pins.len(), 1);
+        let _ = app.update(Message::ShowPart(Kind::Plain));
+        click(&mut app, &t("unlock-notes"));
+        unlock(&mut app, "password 123");
+        click(&mut app, "Diary");
+        assert!(open_note(&app).locked() && !shows(&app, &t("locked-photos-unreadable")));
+        assert_eq!(locked_photos(app.vault.as_ref().unwrap(), &app.attached).len(), 1);
+    }
+
+    // Without the notes there is no copy, not even half of one.
+    let place = folder.join("other");
+    std::fs::create_dir(&place).unwrap();
+    backup::make(&folder.join("gone"), &app.vault_file, &place).unwrap_err();
+    assert_eq!(std::fs::read_dir(&place).unwrap().count(), 0);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Ctrl+Z takes back a word, a button or a paste at a time, with how the text
+/// looked; Ctrl+Y does it again.
+#[test]
+fn steps_can_be_undone() {
+    let (folder, mut app) = test_app("undo");
+    new_note(&mut app, Kind::Plain);
+    type_text(&mut app, "one two\nthree");
+    let _ = app.update(Message::Edit(Action::SelectAll));
+    click_tool(&mut app, icons::BOLD);
+    for _ in 0..2 {
+        let _ = app.update(Message::Edit(Action::Edit(Edit::Backspace)));
+    }
+    type_text(&mut app, "x");
+    let shown = |app: &App| (app.content.text(), app.note_text());
+    let mut steps = vec![shown(&app)];
+    while app.history.can_go(true) {
+        let _ = app.update(Message::Undo);
+        steps.push(shown(&app));
+    }
+    let texts: Vec<_> = steps.iter().map(|(_, markdown)| markdown.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "**x**  ",
+            "",
+            "**one two**  \n**three**  ",
+            "one two  \nthree  ",
+            "one two  \n",
+            "one two  ",
+            "one   ",
+            "",
+        ]
+    );
+    assert!(!app.dirty, "the empty note is the one on the disk");
+    let _ = app.update(Message::Undo);
+    assert_eq!(app.content.text(), "");
+
+    // Forward again, with the button too: the same steps.
+    for step in steps.iter().rev().skip(1) {
+        let _ = app.update(Message::Redo);
+        assert_eq!(shown(&app), *step);
+    }
+    assert!(!app.history.can_go(false));
+    let mut ui = screen(&app);
+    ui.click("↺").unwrap();
+    assert!(matches!(ui.into_messages().collect::<Vec<_>>()[..], [Message::Undo]));
+    let _ = app.update(Message::Undo);
+    // Something new: what was undone is gone.
+    type_text(&mut app, "y");
+    assert!(!app.history.can_go(false));
+    assert_eq!(app.content.text(), "y");
+    let _ = app.update(Message::Undo);
+    assert_eq!(app.note_text(), "", "an undo stops the word");
+
+    // What was selected is selected again, and is written over.
+    type_text(&mut app, "abc");
+    let _ = app.update(Message::Edit(Action::SelectAll));
+    type_text(&mut app, "d");
+    let _ = app.update(Message::Undo);
+    assert_eq!(app.content.selection().as_deref(), Some("abc"));
+    let _ = app.update(Message::Undo);
+    assert_eq!((app.content.text().as_str(), app.content.selection()), ("", None));
+
+    // A box that was ticked, and a list.
+    click_tool(&mut app, icons::CHECKLIST);
+    type_text(&mut app, "milk\neggs");
+    click_at(&mut app, 310.0, 89.0);
+    assert_eq!(app.content.text(), "☑ milk\n☐ eggs");
+    let _ = app.update(Message::Undo);
+    assert_eq!(app.content.text(), "☐ milk\n☐ eggs");
+    snapshot(&app, "15-undo");
+
+    // Markdown, where a button writes signs. Another note starts anew.
+    new_note(&mut app, Kind::Markdown);
+    assert!(!app.history.can_go(true) && !app.history.can_go(false));
+    type_text(&mut app, "word");
+    let _ = app.update(Message::Edit(Action::SelectWord));
+    click_tool(&mut app, icons::BOLD);
+    assert_eq!(app.content.text(), "**word**");
+    let _ = app.update(Message::Undo);
+    assert_eq!(app.content.text(), "word");
+    let _ = app.update(Message::Undo);
+    assert_eq!(app.content.text(), "");
+    // Not while its finished page shows.
+    let _ = app.update(Message::Redo);
+    let _ = app.update(Message::ShowPreview(true));
+    let _ = app.update(Message::Undo);
+    assert!(app.preview.is_some() && app.content.text() == "word");
+
+    // Or it would be saved when the app ends, after the folder is gone.
+    autosave(&mut app);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Another program writes in the notes folder while the app is open.
+#[test]
+fn notes_changed_by_other_programs_are_kept() {
+    let (folder, mut app) = test_app("outside");
+    new_note(&mut app, Kind::Markdown);
+    type_text(&mut app, "first line\nmine");
+    autosave(&mut app);
+    let _ = app.update(Message::AskRename(app.current_place().unwrap()));
+    let _ = app.update(Message::NameInput("Trip".into()));
+    let _ = app.update(Message::Rename);
+    let path = folder.join("notes/Trip.md");
+    let read = |name: &str| std::fs::read_to_string(folder.join("notes").join(name)).unwrap();
+
+    // Written again as it was: nothing happened.
+    std::fs::write(&path, "first line\nmine").unwrap();
+    type_text(&mut app, "!");
+    let _ = app.update(Message::Focused);
+    autosave(&mut app);
+    assert_eq!((read("Trip.md").as_str(), app.notes.len()), ("first line\nmine!", 1));
+
+    // Changed while the app was behind another window: it shows that.
+    std::fs::write(&path, "first line, longer\ntheirs").unwrap();
+    let _ = app.update(Message::Focused);
+    assert_eq!(app.content.text(), "first line, longer\ntheirs");
+    assert!(!app.dirty && app.notice == Some(t("changed-outside")));
+    assert_eq!(app.notes[0].title.as_deref(), Some("first line, longer"));
+    let cursor = app.content.cursor().position;
+    assert_eq!((cursor.line, cursor.column), (1, 5), "the cursor stays where it was");
+    type_text(&mut app, "+");
+    autosave(&mut app);
+    assert_eq!((read("Trip.md").as_str(), app.notes.len()), ("first line, longer\ntheir+s", 1));
+
+    // Changed while the user writes: both stay.
+    type_text(&mut app, " and mine");
+    std::fs::write(&path, "only theirs").unwrap();
+    let _ = app.update(Message::Focused);
+    assert!(app.dirty, "nothing is lost before the save");
+    autosave(&mut app);
+    assert_eq!(read("Trip.md"), "only theirs");
+    assert_eq!(read("Trip 2.md"), "first line, longer\ntheir+ and mines");
+    assert_eq!(open_note(&app).label(), "Trip 2");
+    assert_eq!(app.notes[1].label(), "Trip");
+    assert_eq!(app.notice, Some(t("saved-apart")));
+    // From now on it's written there.
+    type_text(&mut app, "!");
+    autosave(&mut app);
+    assert_eq!((read("Trip.md").as_str(), app.notes.len()), ("only theirs", 2));
+    assert!(read("Trip 2.md").contains('!'));
+    snapshot(&app, "16-changed-outside");
+
+    // Not text any more: it isn't written over, nor shown.
+    let _ = app.update(Message::Select(1));
+    std::fs::write(&path, b"\xff\xfe\x00").unwrap();
+    let _ = app.update(Message::Focused);
+    assert_eq!(app.content.text(), "only theirs");
+    type_text(&mut app, "x");
+    autosave(&mut app);
+    assert_eq!(std::fs::read(&path).unwrap(), b"\xff\xfe\x00");
+    assert_eq!(read("Trip 3.md"), "xonly theirs");
+
+    // A `.txt` isn't kept as it's read: that isn't a change.
+    let old = folder.join("notes/old.txt");
+    std::fs::write(&old, "a *b*\n\n# c").unwrap();
+    let _ = app.update(Message::Focused);
+    let _ = app.update(Message::ShowPart(Kind::Plain));
+    click(&mut app, "a *b*");
+    for letter in ["x", "y"] {
+        type_text(&mut app, letter);
+        autosave(&mut app);
+        let _ = app.update(Message::Focused);
+    }
+    assert_eq!(read("old.txt"), "xya *b*\n\n# c");
+    assert_eq!(app.notes.iter().filter(|note| note.kind() == Kind::Plain).count(), 1);
+    assert!(app.notice.is_none());
+    std::fs::remove_file(&old).unwrap();
+    let _ = app.update(Message::ShowPart(Kind::Markdown));
+
+    // Files that come and go. The open note stays, even without its file.
+    std::fs::write(folder.join("notes/New.md"), "from elsewhere").unwrap();
+    for name in ["Trip.md", "Trip 2.md", "Trip 3.md"] {
+        std::fs::remove_file(folder.join("notes").join(name)).unwrap();
+    }
+    let _ = app.update(Message::Focused);
+    let names: Vec<_> = app.notes.iter().map(Note::label).collect();
+    assert_eq!(names, ["New", "Trip 3"]);
+    assert_eq!((app.content.text().as_str(), app.current), ("xonly theirs", Some(1)));
+    type_text(&mut app, "y");
+    autosave(&mut app);
+    assert_eq!(read("Trip 3.md"), "yxonly theirs");
+
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// What is deleted goes to the trash; what was locked never does.
+#[test]
+fn deleted_notes_go_to_the_trash() {
+    let (folder, mut app) = test_app("trash");
+    let trash = format!("openscribble-test-trash-{}", std::process::id());
+    let trash = std::env::temp_dir().join(trash);
+    let in_trash = |content: &str| {
+        let files = std::fs::read_dir(&trash).into_iter().flatten().flatten();
+        // Those of the other tests come and go.
+        let read = |path| std::fs::read(path).unwrap_or_default();
+        files.filter(|file| read(file.path()).starts_with(content.as_bytes())).count()
+    };
+    let photo = folder.join("trash-photo.jpg");
+    std::fs::write(&photo, "PHOTO-OF-THE-TRASH").unwrap();
+    for text in ["note for the trash", "secret for nobody"] {
+        new_note(&mut app, Kind::Plain);
+        type_text(&mut app, text);
+        insert_photo(&mut app, &photo);
+        autosave(&mut app);
+    }
+    std::fs::remove_file(&photo).unwrap();
+    toggle_lock(&mut app);
+    choose_password(&mut app, "password 123");
+    assert_eq!((in_trash("secret for nobody"), in_trash("PHOTO-OF-THE-TRASH")), (0, 0));
+
+    open_menu(&mut app, "secret for nobody");
+    click(&mut app, &t("delete"));
+    let title = [("title", "secret for nobody".into())];
+    assert!(shows(&app, &t_with("delete-locked-note-hint", &title)));
+    click(&mut app, &t("delete"));
+    assert_eq!((in_trash("secret for nobody"), in_trash("PHOTO-OF-THE-TRASH")), (0, 0));
+
+    open_menu(&mut app, "note for the trash");
+    click(&mut app, &t("delete"));
+    assert!(shows(&app, &t_with("delete-hint", &[("title", "note for the trash".into())])));
+    click(&mut app, &t("delete"));
+    assert_eq!((in_trash("note for the trash"), in_trash("PHOTO-OF-THE-TRASH")), (1, 1));
+    assert!(app.notes.is_empty() && matches!(app.status, Status::Saved));
+
+    // Put back from there, it's in the list again.
+    std::fs::write(folder.join("notes/Untitled.note.md"), "note for the trash  ").unwrap();
+    let _ = app.update(Message::Focused);
+    assert!(shows(&app, "note for the trash"));
+
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The field above the list keeps only the notes with those words, shows them
+/// in the text and goes from one to the next.
+#[test]
+fn notes_can_be_searched() {
+    let (folder, mut app) = test_app("search");
+    for text in ["Caffè\nmilk and **sugar**", "trip\nperché no\nPERCHE sì", "bread"] {
+        new_note(&mut app, Kind::Plain);
+        type_text(&mut app, text);
+    }
+    new_note(&mut app, Kind::Markdown);
+    type_text(&mut app, "# Coffee\nil perchè");
+    let _ = app.update(Message::ShowPart(Kind::Plain));
+    assert_eq!(app.content.text(), "bread");
+
+    type_in(&mut app, SEARCH_FIELD, "perche", false);
+    assert!(shows(&app, "trip") && !shows(&app, "bread") && !shows(&app, "Caffè"));
+    assert!(shows(&app, &t_with("found-in-markdown", &[("count", "1".into())])));
+    let cursor = |app: &App| {
+        let cursor = app.content.cursor();
+        assert!(cursor.selection.is_none());
+        (cursor.position.line, cursor.position.column)
+    };
+    click(&mut app, "trip");
+    assert_eq!(cursor(&app), (1, "perché".len()));
+    snapshot(&app, "17-search");
+    let before = app.content.text();
+    for place in [(2, 6), (1, 7), (2, 6)] {
+        type_in(&mut app, SEARCH_FIELD, "", true);
+        assert_eq!(cursor(&app), place);
+    }
+    assert_eq!(app.content.text(), before, "searching doesn't write");
+
+    // The part that has it.
+    let _ = app.update(Message::ShowPart(Kind::Markdown));
+    assert!(shows(&app, "Coffee"));
+    snapshot(&app, "17b-search-markdown");
+    let _ = app.update(Message::ShowPart(Kind::Plain));
+
+    // Signs as they show, not as they are in the file; names; nothing.
+    for (words, notes) in [("**sugar**", 1), (r"\*", 0), ("  milk ", 1), ("zzz", 0), ("   ", 3)] {
+        let _ = app.update(Message::SearchInput(words.into()));
+        let found = app.notes.iter().filter(|note| note.found && note.kind() == Kind::Plain);
+        assert_eq!(found.count(), notes, "{words:?}");
+        assert_eq!(shows(&app, &t("nothing-found")), notes == 0, "{words:?}");
+    }
+    let bread = app.notes.iter().find(|note| note.title.as_deref() == Some("bread"));
+    let _ = app.update(Message::AskRename(bread.unwrap().place.clone()));
+    let _ = app.update(Message::NameInput("Shopping".into()));
+    let _ = app.update(Message::Rename);
+    let _ = app.update(Message::SearchInput("SHOP".into()));
+    assert!(shows(&app, "Shopping"));
+
+    // A locked note is found only while it's open.
+    click(&mut app, "Shopping");
+    toggle_lock(&mut app);
+    choose_password(&mut app, "password 123");
+    let _ = app.update(Message::SearchInput("bread".into()));
+    assert!(shows(&app, "Shopping"));
+    autosave(&mut app);
+    assert!(shows(&app, "Shopping"));
+    let _ = app.update(Message::LockSession);
+    assert!(!shows(&app, "Shopping") && shows(&app, &t("nothing-found")));
+
+    // The button stops; a new note doesn't hide.
+    click(&mut app, "×");
+    assert!(app.search.is_empty() && shows(&app, "trip"));
+    let _ = app.update(Message::SearchInput("trip".into()));
+    let _ = app.update(Message::NewNote);
+    assert!(app.search.is_empty() && app.notes.iter().all(|note| note.found));
+
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Pinned notes are before the others, also after a restart, with another name
+/// or locked.
+#[test]
+fn notes_can_be_pinned() {
+    let (folder, mut app) = test_app("pins");
+    for text in ["bread", "trip", "milk"] {
+        new_note(&mut app, Kind::Plain);
+        type_text(&mut app, text);
+        autosave(&mut app);
+    }
+    let listed = |app: &App| {
+        let mut ui = screen(app);
+        let mut notes: Vec<_> = ["bread", "trip", "milk", "Holidays"]
+            .into_iter()
+            .filter_map(|name| Some((ui.find(name).ok()?.bounds().y as i32, name)))
+            .collect();
+        notes.sort();
+        notes.into_iter().map(|(_, name)| name).collect::<Vec<_>>()
+    };
+    // The open note, that is also in the field.
+    let _ = app.update(Message::Select(1));
+    assert!(!shows(&app, &t("pinned-section")) && !shows(&app, &t("others-section")));
+
+    open_menu(&mut app, "bread");
+    click(&mut app, &t("pin"));
+    assert_eq!(listed(&app), ["bread", "milk", "trip"]);
+    assert!(shows(&app, &t("pinned-section")) && shows(&app, &t("others-section")));
+    assert_eq!(app.content.text(), "trip", "the open note stays open");
+    snapshot(&app, "18-pinned");
+    let mut again = restart(&folder);
+    assert_eq!(listed(&again)[0], "bread");
+
+    // Renamed, locked and back, it stays; and what is locked shows nowhere.
+    let bread = |app: &App| app.notes.iter().find(|note| note.pinned).unwrap().place.clone();
+    let _ = again.update(Message::AskRename(bread(&again)));
+    let _ = again.update(Message::NameInput("Holidays".into()));
+    let _ = again.update(Message::Rename);
+    assert_eq!(storage::read_pinned(&again.folder).unwrap().first().unwrap(), "Holidays.note.md");
+    let _ = again.update(Message::ToggleLock(bread(&again)));
+    choose_password(&mut again, "password 123");
+    assert_eq!(listed(&again)[0], "Holidays");
+    assert!(again.notes.iter().any(|note| note.locked() && note.pinned));
+    assert_nothing_in_plain_sight(&folder, &["Holidays"]);
+    let locked = bread(&again);
+    for pinned in [false, true] {
+        let _ = again.update(Message::TogglePin(locked.clone()));
+        assert_eq!(again.notes.iter().any(|note| note.pinned), pinned);
+    }
+    let _ = again.update(Message::ToggleLock(locked));
+    assert!(again.notes[0].pinned && !again.notes[0].locked());
+    assert!(storage::read_pinned(&again.folder).unwrap().contains("Holidays.note.md"));
+
+    // Another window of the app, and a note that is gone.
+    let trip = again.notes.iter().find(|note| note.label() == "trip").unwrap();
+    let names = ["gone.md".into(), file_name(trip.place.path())].into();
+    storage::save_pinned(&again.folder, &names).unwrap();
+    let _ = again.update(Message::Focused);
+    assert_eq!(listed(&again)[0], "trip");
+    open_menu(&mut again, "trip");
+    click(&mut again, &t("unpin"));
+    assert!(storage::read_pinned(&again.folder).unwrap().is_empty());
+
+    drop((app, again));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// After some time without using the app the locked notes close, and what was
+/// being written is saved.
+#[test]
+fn locked_notes_lock_again_by_themselves() {
+    let (folder, mut app) = test_app("idle");
+    new_note(&mut app, Kind::Plain);
+    type_text(&mut app, "secret");
+    toggle_lock(&mut app);
+    choose_password(&mut app, "password 123");
+    type_text(&mut app, "!");
+    let _ = app.update(Message::AskRename(app.current_place().unwrap()));
+    let _ = app.update(Message::Idle(599));
+    assert!(app.vault.is_some());
+    app.settings.lock_after = 0;
+    let _ = app.update(Message::Idle(u64::MAX));
+    assert!(app.vault.is_some(), "never");
+    let _ = app.update(Message::ChooseLockAfter(minutes(5)));
+    let _ = app.update(Message::Idle(300));
+    assert!(app.vault.is_none() && app.current.is_none() && app.content.text().is_empty());
+    assert!(matches!(app.modal, Modal::None) && app.notes.is_empty() && !app.dirty);
+    assert_eq!(app.notice, Some(t_with("locked-by-itself", &[("time", minutes(5))])));
+    let vault = Vault::open(&app.vault_file, "password 123").unwrap();
+    assert!(vault.text(&vault.note_names()[0]).unwrap().contains('!'));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Photos pasted, or dropped on the window; those for a locked note never go
+/// on the disk in the clear.
+#[test]
+fn photos_can_be_pasted_and_dropped() {
+    let (folder, mut app) = test_app("paste");
+    let picture = ::image::RgbImage::from_fn(60, 40, |x, _| ::image::Rgb([x as u8 * 4, 90, 200]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut png, ::image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let pasted = || Message::Pasted(Found::Photos(vec![Photo::Copied(png.clone().into())]));
+    let photos = |app: &App| {
+        let files = std::fs::read_dir(app.folder.join("photos"));
+        files.map_or(0, Iterator::count)
+    };
+
+    // No note, or not a photo: it says so.
+    let _ = app.update(pasted());
+    assert!(matches!(app.modal, Modal::None) && app.notice == Some(t("no-note-open")));
+    new_note(&mut app, Kind::Plain);
+    let _ = app.update(Message::PhotoPicked(Some("C:/list.pdf".into())));
+    assert!(matches!(app.modal, Modal::None) && app.notice == Some(t("not-a-photo")));
+
+    // One pasted, then two dropped together.
+    let _ = app.update(pasted());
+    if cfg!(feature = "ocr") {
+        assert!(shows(&app, &t("photo-pasted")));
+        snapshot(&app, "19-pasted");
+        click(&mut app, &t("insert-photo"));
+    }
+    let copy = app.folder.join("photos/photo.png");
+    assert!(std::fs::read(&copy).unwrap() == png, "it isn't as it was");
+    let files = ["one.PNG", "two.png"].map(|name| folder.join(name));
+    for file in &files {
+        std::fs::write(file, &png).unwrap();
+        let _ = app.update(Message::PhotoPicked(Some(file.clone())));
+    }
+    if cfg!(feature = "ocr") {
+        assert!(shows(&app, &t_with("photos-chosen", &[("count", "2".into())])));
+        click(&mut app, &t("insert-photo"));
+    }
+    assert_eq!((app.attached.len(), photos(&app)), (3, 3));
+
+    // Under another screen nothing is added.
+    let _ = app.update(Message::ShowSettings);
+    let _ = app.update(pasted());
+    assert!(matches!(app.modal, Modal::Settings { .. }) && app.attached.len() == 3);
+    let _ = app.update(Message::CancelModal);
+
+    // Text goes on as before, and can be undone.
+    let _ = app.update(Message::Pasted(Found::Text("some text".into())));
+    assert_eq!(app.content.text(), "some text");
+    let _ = app.update(Message::Undo);
+    assert_eq!(app.content.text(), "");
+
+    // In a locked note.
+    new_note(&mut app, Kind::Markdown);
+    toggle_lock(&mut app);
+    choose_password(&mut app, "password 123");
+    let _ = app.update(Message::ShowPreview(true));
+    let _ = app.update(pasted());
+    if cfg!(feature = "ocr") {
+        click(&mut app, &t("insert-photo"));
+    }
+    assert!(app.preview.is_none() && app.content.text().contains("![](photos/photo.png)"));
+    autosave(&mut app);
+    assert!(app.vault.as_ref().unwrap().get("photos/photo.png") == Some(&png[..]));
+    assert_eq!(photos(&app), 3, "a copy in the clear");
+
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The search finds what the photos show. The caption of a photo goes where the
+/// photo goes: in the clear, in the encrypted file or away.
+#[test]
+fn photos_are_found_by_what_they_show() {
+    let (folder, mut app) = test_app("captions");
+    let photo = Path::new("tests/fixtures/ocr-clean.png");
+    let file = app.folder.join(".captions");
+    let search = |app: &mut App, words: &str| {
+        let _ = app.update(Message::SearchInput(words.to_owned()));
+        app.notes.iter().filter(|note| note.found).count()
+    };
+    // As the app does in the background.
+    let describe = |app: &mut App, locked, text: &str| {
+        let link = app.photo_links().remove(0);
+        let size = std::fs::metadata(photo).unwrap().len();
+        let caption = Caption {
+            stamp: if locked { size.to_string() } else { "old".to_owned() },
+            things: vec!["receipt".to_owned()],
+            text: text.to_owned(),
+        };
+        app.describing = true;
+        let _ = app.update(Message::Described { locked, link, caption: Ok(caption) });
+        assert!(!app.describing);
+    };
+
+    new_note(&mut app, Kind::Markdown);
+    type_text(&mut app, "Something else");
+    new_note(&mut app, Kind::Plain);
+    insert_photo(&mut app, photo);
+    describe(&mut app, false, "Bagno Perla 12,50");
+    assert_eq!(search(&mut app, "perla"), 0, "it's off");
+    app.settings.captions = true;
+    assert_eq!(search(&mut app, "PERLA scontrino"), 1);
+    snapshot(&app, "20-found-in-photo");
+    assert_eq!(search(&mut app, "perla cane"), 0);
+    let link = app.attached[0].clone();
+    let _ = app.update(Message::ShowPhoto(link.clone()));
+    assert!(shows(&app, &app.caption_text(&link).unwrap()));
+    snapshot(&app, "21-caption");
+    let _ = app.update(Message::CancelModal);
+    #[cfg(feature = "ocr")]
+    {
+        let _ = app.describe_next();
+        assert_eq!(app.photos_left, 1, "the caption was about another photo");
+    }
+
+    // Not the open note, and after a restart.
+    let _ = app.update(Message::ShowPart(Kind::Markdown));
+    assert_eq!(search(&mut app, "perla"), 1);
+    drop(app);
+    let mut app = restart(&folder);
+    app.settings.captions = true;
+    let _ = app.update(Message::ShowPart(Kind::Plain));
+    assert_eq!(search(&mut app, "perla"), 1);
+
+    toggle_lock(&mut app);
+    choose_password(&mut app, "password 123");
+    assert_eq!(std::fs::read(&file).unwrap(), b"", "what the photo says is still there");
+    assert_eq!(search(&mut app, "perla"), 0);
+    describe(&mut app, true, "Bagno Perla 12,50");
+    assert_eq!(search(&mut app, "perla"), 1);
+    assert_nothing_in_plain_sight(&folder, &["Perla", "receipt"]);
+    let _ = app.update(Message::LockSession);
+    assert!(app.locked_captions.is_empty());
+    let _ = app.update(Message::ShowUnlock);
+    unlock(&mut app, "password 123");
+    assert_eq!(search(&mut app, "perla"), 1);
+    #[cfg(feature = "ocr")]
+    assert_eq!(app.photos_left, 0);
+
+    // One that comes when the notes are closed is about nothing any more, and
+    // after a failure the app waits.
+    let _ = app.update(Message::LockSession);
+    let late = |caption| Message::Described { locked: true, link: link.clone(), caption };
+    let _ = app.update(late(Ok(Caption::default())));
+    assert!(app.locked_captions.is_empty() && app.captions.is_empty());
+    app.describing = true;
+    let _ = app.update(late(Err("no model".to_owned())));
+    assert!(app.describing && app.notice.as_ref().unwrap().contains("no model"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn the_link_under_the_cursor_is_known() {
+    let (folder, mut app) = test_app("links");
+    new_note(&mut app, Kind::Markdown);
+    type_text(&mut app, "è https://a.it, [qui](https://b.it) e basta");
+    let mut at = |column: usize| {
+        app.move_cursor(text_editor::Cursor {
+            position: text_editor::Position { line: 0, column },
+            selection: None,
+        });
+        app.link_at_cursor()
+    };
+    let expected = [None, Some("https://a.it"), Some("https://b.it"), None];
+    assert_eq!([0, 5, 20, 40].map(&mut at).each_ref().map(Option::as_deref), expected);
+    autosave(&mut app);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The place of the window is kept, and nothing else changes in the settings.
+#[test]
+fn the_window_is_remembered() {
+    let (folder, mut app) = test_app("frame");
+    let file = folder.join("settings.txt");
+    app.settings_file = Some(file.clone());
+    settings::save(&file, &Settings { light: true, ..Settings::default() }).unwrap();
+    let frame = Frame::read("10 20 1000 700 maximized");
+    let _ = app.update(Message::Quit(None));
+    let _ = app.update(Message::Quit(frame));
+    assert_eq!(settings::load(&file), Settings { light: true, frame, ..Settings::default() });
+    let _ = app.update(Message::ShowSettings);
+    assert!(shows(&app, &format!("OpenScribble {}", env!("CARGO_PKG_VERSION"))));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The light theme, on every kind of screen.
+#[test]
+fn there_is_a_light_theme() {
+    let (folder, mut app) = test_app("light");
+    let dark = screen(&app).snapshot(&app.theme()).unwrap();
+    let _ = app.update(Message::ChooseTheme(t("theme-light")));
+    assert!(app.settings.light);
+    let picture = folder.join("light");
+    assert!(dark.matches_hash(&picture).unwrap());
+    let now = screen(&app).snapshot(&app.theme()).unwrap();
+    assert!(!now.matches_hash(&picture).unwrap(), "it looks the same");
+
+    let shot = |app: &App, name: &str| {
+        if let Some(folder) = std::env::var_os("NOTES_SNAPSHOTS") {
+            let picture = screen(app).snapshot(&app.theme()).unwrap();
+            let file = PathBuf::from(folder).join(name);
+            let _ = std::fs::remove_file(file.with_file_name(format!("{name}-tiny-skia.png")));
+            assert!(picture.matches_image(file).unwrap());
+        }
+    };
+    new_note(&mut app, Kind::Plain);
+    click_tool(&mut app, icons::HEADING);
+    type_text(&mut app, "Trip\nA ");
+    click_tool(&mut app, icons::BOLD);
+    type_text(&mut app, "wonderful day\n");
+    click_tool(&mut app, icons::CHECKLIST);
+    type_text(&mut app, "tickets\npassport");
+    let _ = app.update(Message::TogglePin(app.current_place().unwrap()));
+    new_note(&mut app, Kind::Plain);
+    type_text(&mut app, "milk, tickets");
+    let _ = app.update(Message::SearchInput("tickets".into()));
+    let _ = app.update(Message::Select(1));
+    shot(&app, "20-light");
+    let _ = app.update(Message::ShowSettings);
+    shot(&app, "20b-light-settings");
+    let _ = app.update(Message::CancelModal);
+    let _ = app.update(Message::AskDeleteNote(app.current_place().unwrap()));
+    shot(&app, "20c-light-delete");
+    let _ = app.update(Message::CancelModal);
+    new_note(&mut app, Kind::Markdown);
+    let text = "# Title\nSome `code` and [a link](https://example.com)\n\n\
+        ```\nlet x = 1;\n```\n\n> quote";
+    type_text(&mut app, text);
+    let _ = app.update(Message::ShowPreview(true));
+    shot(&app, "20d-light-preview");
+    autosave(&mut app);
     std::fs::remove_dir_all(&folder).unwrap();
 }

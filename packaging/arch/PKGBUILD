@@ -41,6 +41,8 @@ checkdepends=('ttf-dejavu')
 optdepends=(
   'noto-fonts-cjk: Chinese and Japanese text'
   'noto-fonts-emoji: emoji'
+  'wl-clipboard: paste photos on Wayland'
+  'xclip: paste photos on X11'
 )
 # !lto: makepkg's -flto turns the C code of some crates (ring, onig) into GCC
 # LTO objects that Rust's linker (lld) can't read. !debug: the release

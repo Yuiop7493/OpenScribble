@@ -21,7 +21,9 @@
 //! its tag. The photos' file: nonce, encrypted content, tag. The content: for
 //! each file its name and its bytes, each after its length (64 bits, little
 //! endian); a name of length 0 ends the list. With the notes there is one
-//! named `PHOTOS`, that says which is the photos' file (see `PhotosFile`).
+//! named `PHOTOS`, that says which is the photos' file (see `PhotosFile`);
+//! `PINNED`, if there are any, has the names of the pinned notes, one per line,
+//! and `CAPTIONS` what the photos show (see `captions`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -34,7 +36,9 @@ use chacha20poly1305::aead::OsRng;
 use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::{AeadCore, AeadInPlace, KeyInit, Tag, XChaCha20Poly1305, XNonce};
 
+use crate::captions::{self, Captions};
 use crate::i18n::t;
+use crate::photos::Photo;
 use crate::storage::{self, Kind};
 
 /// What the file is, and the version of its format: changing the format, or
@@ -63,6 +67,9 @@ const TAG_SIZE: usize = 16;
 
 /// No note and no photo can have this name.
 const PHOTOS: &str = "photos/";
+/// The same. Version 1.0.0 of the app shows these as notes.
+const PINNED: &str = "pinned";
+const CAPTIONS: &str = "captions";
 
 type Header = [u8; HEADER_SIZE];
 type Files = BTreeMap<String, Vec<u8>>;
@@ -229,8 +236,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn is_note(name: &str) -> bool {
-    !name.starts_with("photos/")
+fn is_photo(name: &str) -> bool {
+    name.starts_with("photos/")
 }
 
 /// The open files: the notes and their photos in memory, and the key to write
@@ -303,7 +310,7 @@ impl Vault {
     pub fn note_names(&self) -> Vec<String> {
         self.files
             .keys()
-            .filter(|name| is_note(name))
+            .filter(|name| !is_photo(name) && *name != PINNED && *name != CAPTIONS)
             .cloned()
             .collect()
     }
@@ -323,15 +330,63 @@ impl Vault {
     }
 
     pub fn put(&mut self, name: &str, bytes: Vec<u8>) {
-        self.photos_changed |= !is_note(name);
+        self.photos_changed |= is_photo(name);
         self.files.insert(name.to_owned(), bytes);
         self.changed.insert(name.to_owned());
     }
 
     fn remove(&mut self, name: &str) {
-        self.photos_changed |= !is_note(name);
+        self.photos_changed |= is_photo(name);
         self.changed.insert(name.to_owned());
         self.files.remove(name);
+        if is_photo(name) {
+            self.add_captions(Captions::new());
+        }
+    }
+
+    /// All the photos: the link of each, and its size.
+    #[cfg(feature = "ocr")]
+    pub fn photos(&self) -> impl Iterator<Item = (&str, usize)> {
+        let photos = self.files.iter().filter(|(name, _)| is_photo(name));
+        photos.map(|(name, bytes)| (name.as_str(), bytes.len()))
+    }
+
+    pub fn captions(&self) -> Captions {
+        self.text(CAPTIONS).map(|text| captions::read(&text)).unwrap_or_default()
+    }
+
+    /// Also takes away those of photos that are gone.
+    pub fn add_captions(&mut self, new: Captions) {
+        let mut captions = self.captions();
+        captions.extend(new);
+        captions.retain(|link, _| self.files.contains_key(link));
+        let text = captions::write(&captions).into_bytes();
+        if text.is_empty() {
+            if self.files.contains_key(CAPTIONS) {
+                self.remove(CAPTIONS);
+            }
+        } else if self.get(CAPTIONS) != Some(&text) {
+            self.put(CAPTIONS, text);
+        }
+    }
+
+    pub fn is_pinned(&self, name: &str) -> bool {
+        let names = self.text(PINNED).unwrap_or_default();
+        names.lines().any(|other| other == name)
+    }
+
+    /// Pins the note `name`, or not any more.
+    pub fn pin(&mut self, name: &str, pinned: bool) {
+        if self.is_pinned(name) == pinned {
+            return;
+        }
+        let names = self.text(PINNED).unwrap_or_default();
+        let others = names.lines().filter(|other| *other != name);
+        let names: Vec<_> = others.chain(pinned.then_some(name)).collect();
+        match names[..] {
+            [] => self.remove(PINNED),
+            _ => self.put(PINNED, names.join("\n").into_bytes()),
+        }
     }
 
     /// Adds a note and its photos (link and content) under free names, and
@@ -356,13 +411,13 @@ impl Vault {
         Ok(name)
     }
 
-    /// Adds a copy of the photo at `source`, as it is. Returns its link.
-    pub fn add_photo(&mut self, source: &Path) -> Result<String, String> {
+    /// Adds a copy of a photo, as it is. Returns its link.
+    pub fn add_photo(&mut self, photo: &Photo) -> Result<String, String> {
         self.take_outside_changes()?;
         self.check_photos()?;
-        let bytes = fs::read(source).map_err(|error| error.to_string())?;
-        let name = self.unused_photo_name(source);
-        self.put(&name, bytes);
+        let bytes = photo.read().map_err(|error| error.to_string())?;
+        let name = self.unused_photo_name(photo.path());
+        self.put(&name, bytes.into_owned());
         Ok(name)
     }
 
@@ -373,15 +428,19 @@ impl Vault {
         let Some(bytes) = self.files.get(name).cloned() else {
             return Ok(name.to_owned());
         };
+        let pinned = self.is_pinned(name);
+        self.pin(name, false);
         self.remove(name);
         let new = self.unused_note_name(base, storage::kind(Path::new(name)));
         self.put(&new, bytes);
+        self.pin(&new, pinned);
         Ok(new)
     }
 
     /// Removes a note and its photos, except those that other notes use.
     pub fn remove_note(&mut self, name: &str) {
         let links = storage::photo_links(&self.text(name).unwrap_or_default());
+        self.pin(name, false);
         self.remove(name);
         for link in links {
             self.remove_photo(&link);
@@ -392,7 +451,9 @@ impl Vault {
     pub fn remove_photo(&mut self, link: &str) {
         let needle = format!("]({link})");
         let used = self.files.iter().any(|(name, bytes)| {
-            is_note(name) && String::from_utf8_lossy(bytes).contains(&needle)
+            !is_photo(name)
+                && name != CAPTIONS
+                && String::from_utf8_lossy(bytes).contains(&needle)
         });
         if !used {
             self.remove(link);
@@ -528,14 +589,14 @@ impl Vault {
     fn entries(&self, notes: bool) -> impl Iterator<Item = (&str, &[u8])> + Clone {
         self.files
             .iter()
-            .filter(move |(name, _)| is_note(name) == notes)
+            .filter(move |(name, _)| is_photo(name) != notes)
             .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
     }
 
     /// Reads what another window of the app saved meanwhile. The files stay
     /// closed to other windows until what it returns is dropped.
     fn take_outside_changes(&mut self) -> Result<Option<fs::File>, String> {
-        let lock = self.lock();
+        let lock = lock(&self.path);
         let mut header = [0; HEADER_SIZE];
         match fs::File::open(&self.path).and_then(|mut file| file.read_exact(&mut header)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(lock),
@@ -550,7 +611,7 @@ impl Vault {
         let mut merged = unseal(&self.key.cipher, START_SIZE, file).ok_or_else(damaged)?;
         self.photos = merged.remove(PHOTOS).and_then(|bytes| bytes.try_into().ok());
         // Those of version 1 have to move to a file of their own.
-        self.photos_changed |= merged.keys().any(|name| !is_note(name));
+        self.photos_changed |= merged.keys().any(|name| is_photo(name));
         self.photos_unreadable = false;
         if let Some(photos) = self.photos {
             let file = fs::read(self.photos_path(&photos)).unwrap_or_default();
@@ -569,21 +630,22 @@ impl Vault {
         self.header = Some(header);
         Ok(lock)
     }
+}
 
-    /// `None` where files can't be locked: there, two windows that save in the
-    /// same instant can lose a change.
-    fn lock(&self) -> Option<fs::File> {
-        let folder = photos_folder(&self.path);
-        fs::create_dir_all(&folder).ok()?;
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(folder.join("lock"))
-            .ok()?;
-        file.lock().ok()?;
-        Some(file)
-    }
+/// Until what it returns is dropped, nobody else saves `vault` or its photos.
+/// `None` where files can't be locked: there, two windows that save in the
+/// same instant can lose a change.
+pub fn lock(vault: &Path) -> Option<fs::File> {
+    let folder = photos_folder(vault);
+    fs::create_dir_all(&folder).ok()?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join("lock"))
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 /// Linux also promises memory that it doesn't have, then has to end some
@@ -740,6 +802,52 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
     }
 
+    #[test]
+    fn pinned_notes_keep_their_pin() {
+        let folder = test_folder("pins");
+        let path = folder.join("locked-notes.vault");
+        let mut vault = Vault::create(&path, "pw").unwrap();
+        for name in ["A.md", "B.md"] {
+            vault.put(name, b"text".to_vec());
+            vault.pin(name, true);
+        }
+        let name = vault.rename_note("A.md", "C").unwrap();
+        vault.save().unwrap();
+        let mut vault = Vault::open(&path, "pw").unwrap();
+        assert!(vault.is_pinned(&name) && vault.is_pinned("B.md") && !vault.is_pinned("A.md"));
+        assert_eq!(vault.note_names(), ["B.md", "C.md"], "the list isn't a note");
+        vault.remove_note("B.md");
+        vault.pin("C.md", false);
+        assert_eq!(vault.files.len(), 1, "no list if nothing is pinned");
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// What was in a photo goes away with it.
+    #[test]
+    fn captions_stay_with_their_photos() {
+        let folder = test_folder("captions");
+        let path = folder.join("locked-notes.vault");
+        let mut vault = Vault::create(&path, "pw").unwrap();
+        let links = ["photos/a.png", "photos/b.png"];
+        for link in links {
+            vault.put(link, b"photo".to_vec());
+        }
+        vault.put("Trip.md", b"![](photos/a.png)".to_vec());
+        let caption = |link: &str| captions::read(&format!("{link}\t5\tdog\ttext\n"));
+        for link in links.iter().chain(&["photos/gone.png"]) {
+            vault.add_captions(caption(link));
+        }
+        vault.save().unwrap();
+        let mut vault = Vault::open(&path, "pw").unwrap();
+        assert!(vault.captions().keys().eq(&links));
+        assert_eq!(vault.note_names(), ["Trip.md"], "they aren't a note");
+        vault.remove_photo(links[1]);
+        assert_eq!(vault.captions(), caption(links[0]));
+        vault.remove_note("Trip.md");
+        assert!(vault.files.is_empty());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
     /// Typing doesn't write the photos again; they are kept byte for byte, and
     /// an old file can't take the place of the last one.
     #[test]
@@ -749,7 +857,7 @@ mod tests {
         let state = || (photos_file(&path), fs::read(photos_file(&path)).unwrap());
         let source = Path::new("tests/fixtures/ocr-photo.jpg");
         let mut vault = Vault::create(&path, "pw").unwrap();
-        let link = vault.add_photo(source).unwrap();
+        let link = vault.add_photo(&Photo::File(source.into())).unwrap();
         vault.put("Trip.md", format!("![]({link})").into_bytes());
         vault.save().unwrap();
         let old = state();
@@ -840,7 +948,7 @@ mod tests {
         fs::write(&photos, &bad).unwrap();
         let mut open = Vault::open(&path, "pw").unwrap();
         assert!(open.photos_problem().is_some());
-        assert!(open.add_photo(&source).is_err());
+        assert!(open.add_photo(&Photo::File(source.clone())).is_err());
         let mut without = open.clone();
         without.remove_note("A.md");
         assert!(without.save().is_err());
@@ -882,7 +990,7 @@ mod tests {
         delete_photos(&path).unwrap();
         let mut open = Vault::open(&path, "new pw").unwrap();
         assert!(open.photos_problem().is_some());
-        assert_eq!(open.add_photo(&source).unwrap(), "photos/other.jpg");
+        assert_eq!(open.add_photo(&Photo::File(source.clone())).unwrap(), "photos/other.jpg");
         open.save().unwrap();
         assert!(open.photos_problem().is_none());
         photos_file(&path);

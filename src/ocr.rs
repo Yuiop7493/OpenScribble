@@ -5,11 +5,16 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
+use image::RgbImage;
+use oar_ocr::core::config::OrtSessionConfig;
+use oar_ocr::core::inference::initialize_ort_environment;
 use oar_ocr::prelude::{OAROCRBuilder, PpOcrV6Size};
+use ort::environment::Environment;
 
+use crate::photos::Photo;
 use crate::settings::OcrModel;
 
 #[cfg(windows)]
@@ -22,7 +27,7 @@ const RUNTIME_FILE: &str = "libonnxruntime.so";
 /// The dictionary shared by the Small and Medium models.
 const SHARED_DICTIONARY: &str = "ppocrv6_dict.txt";
 
-static RUNTIME_LOADED: AtomicBool = AtomicBool::new(false);
+static RUNTIME_LOADED: Mutex<bool> = Mutex::new(false);
 
 /// Points the OCR library at the models folder in the app's folder. Must run
 /// first thing in `main`, while the program still has a single thread.
@@ -104,17 +109,30 @@ pub fn delete(model: OcrModel) -> io::Result<()> {
     Ok(())
 }
 
-/// The text in the photo at `path`: words on the same line joined by spaces,
+/// The text in a photo: words on the same line joined by spaces,
 /// one line of text per line.
-pub fn read_text(path: &Path, model: OcrModel) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+pub fn read_text(photo: &Photo, model: OcrModel) -> Result<String, String> {
+    let bytes = photo.read().map_err(|error| error.to_string())?;
     let image = crate::photos::decode_upright(&bytes)
         .map_err(|error| error.to_string())?
         .to_rgb8();
+    text_in(image, model, None)
+}
+
+/// Likewise, on so many threads; `None` for as many as the processor likes.
+pub fn text_in(
+    image: RgbImage,
+    model: OcrModel,
+    threads: Option<usize>,
+) -> Result<String, String> {
     load_runtime()?;
+    let mut builder = preset(model);
+    if let Some(threads) = threads {
+        builder = builder.ort_session(OrtSessionConfig::new().with_intra_threads(threads));
+    }
     // Built for each photo (0.2 s) and dropped right after: while loaded the
     // Small models take about 200 MB of RAM, and dropping them gives it back.
-    let engine = preset(model).build().map_err(|error| error.to_string())?;
+    let engine = builder.build().map_err(|error| error.to_string())?;
     let pages = engine
         .predict_with_rows(vec![image])
         .map_err(|error| error.to_string())?;
@@ -129,26 +147,27 @@ pub fn read_text(path: &Path, model: OcrModel) -> Result<String, String> {
 
 /// Loads ONNX Runtime once: from `ORT_DYLIB_PATH` if set, else the copy next
 /// to the program, else the system's.
-fn load_runtime() -> Result<(), String> {
-    if RUNTIME_LOADED.load(Ordering::Acquire) {
-        return Ok(());
+pub fn load_runtime() -> Result<Environment, String> {
+    let mut loaded = RUNTIME_LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*loaded {
+        let path = match std::env::var_os("ORT_DYLIB_PATH") {
+            Some(path) => PathBuf::from(path),
+            None => std::env::current_exe()
+                .ok()
+                .and_then(|exe| Some(exe.parent()?.join(RUNTIME_FILE)))
+                .filter(|path| path.exists())
+                .unwrap_or_else(|| PathBuf::from(RUNTIME_FILE)),
+        };
+        drop(ort::init_from(&path).map_err(|error| format!("{}: {error}", path.display()))?);
+        *loaded = true;
     }
-    let path = match std::env::var_os("ORT_DYLIB_PATH") {
-        Some(path) => PathBuf::from(path),
-        None => std::env::current_exe()
-            .ok()
-            .and_then(|exe| Some(exe.parent()?.join(RUNTIME_FILE)))
-            .filter(|path| path.exists())
-            .unwrap_or_else(|| PathBuf::from(RUNTIME_FILE)),
-    };
-    drop(ort::init_from(&path).map_err(|error| format!("{}: {error}", path.display()))?);
-    RUNTIME_LOADED.store(true, Ordering::Release);
-    Ok(())
+    // There can be one for the whole program: that of the OCR library.
+    initialize_ort_environment().map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use crate::photos::Photo;
     use std::time::Instant;
 
     use crate::settings::OcrModel;
@@ -163,7 +182,7 @@ mod tests {
             ("tests/fixtures/ocr-photo.jpg", ["città", "Grüße", "12,50"]),
         ] {
             let start = Instant::now();
-            let text = super::read_text(Path::new(file), OcrModel::Small).unwrap();
+            let text = super::read_text(&Photo::File(file.into()), OcrModel::Small).unwrap();
             println!(
                 "--- {file} ({:.2} s)\n{text}",
                 start.elapsed().as_secs_f32()
