@@ -80,8 +80,8 @@ can't be dropped on the window yet: the library that draws it doesn't take them.
 file for distributions from 2020 on. Nothing to install: make it executable and
 open it.
 
-    chmod +x OpenScribble-1.1.1-x86_64.AppImage
-    ./OpenScribble-1.1.1-x86_64.AppImage
+    chmod +x OpenScribble-1.1.2-x86_64.AppImage
+    ./OpenScribble-1.1.2-x86_64.AppImage
 
 If it says that FUSE is missing, install your distribution's `fuse3`, or start
 it with `--appimage-extract-and-run`.
@@ -102,7 +102,7 @@ the two:
     cd packaging/arch
     makepkg -s                                        # sources from GitHub
     OPENSCRIBBLE_GIT=file://$HOME/OpenScribble makepkg -s   # or from a local checkout
-    sudo pacman -U openscribble-1.1.1-1-x86_64.pkg.tar.zst  # or openscribble-noocr-…
+    sudo pacman -U openscribble-1.1.2-1-x86_64.pkg.tar.zst  # or openscribble-noocr-…
 
 While the GitHub repository is private, use the SSH address instead:
 `OPENSCRIBBLE_GIT=ssh://git@github.com/Yuiop7493/OpenScribble.git makepkg -s`.
