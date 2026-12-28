@@ -235,6 +235,26 @@ fn end_of_code(text: &str, fence: usize) -> Option<usize> {
     }
 }
 
+/// What was copied from a plain note: the clipboard only has its text.
+pub struct Copied {
+    text: String,
+    looks: Looks,
+}
+
+impl Copied {
+    /// True if `text`, from the clipboard, is still this.
+    pub fn is(&self, text: &str) -> bool {
+        lines(&self.text).eq(lines(text))
+    }
+
+    /// For a Markdown note; `None` if it's text like any other.
+    pub fn markdown(&self) -> Option<String> {
+        let looks = self.looks.iter().flatten().any(|look| *look != 0);
+        let formatted = looks || lines(&self.text).any(|line| marker(line).is_some());
+        formatted.then(|| to_markdown(&self.text, &self.looks).trim_end().to_owned())
+    }
+}
+
 /// How the open note looks, kept in step with its text in the text field.
 #[derive(Default)]
 pub struct Formatting {
@@ -274,6 +294,33 @@ impl Formatting {
 
     /// The cursor was moved without `perform`.
     pub fn moved(&mut self, content: &Content) {
+        self.typing = self.look_at_cursor(content);
+    }
+
+    /// The selected text with its look; `None` if there is none.
+    pub fn copy(&self, content: &mut Content) -> Option<Copied> {
+        let text = content.selection().filter(|text| !text.is_empty())?;
+        let (start, end) = selected(content);
+        let mut looks = self.looks[start.line..=end.line].to_vec();
+        // The end first: it can be the same line.
+        looks.last_mut()?.truncate(end.column);
+        looks.first_mut()?.drain(..start.column);
+        Some(Copied { text, looks })
+    }
+
+    /// Gives its look back to `copied`, just pasted: it ends at the cursor. A
+    /// line is a title if it starts with one, as when typing.
+    pub fn paint(&mut self, content: &Content, copied: &Copied) {
+        let end = content.cursor().position;
+        let first = end.line + 1 - copied.looks.len();
+        let lines = &mut Arc::make_mut(&mut self.looks)[first..=end.line];
+        let last = lines.len() - 1;
+        for (number, (line, looks)) in lines.iter_mut().zip(&copied.looks).enumerate() {
+            let to = if number == last { end.column } else { line.len() };
+            line[to - looks.len()..to].copy_from_slice(looks);
+            let title = line.first().map_or(0, |look| look & TITLE);
+            line.iter_mut().for_each(|look| *look = *look & !TITLE | title);
+        }
         self.typing = self.look_at_cursor(content);
     }
 

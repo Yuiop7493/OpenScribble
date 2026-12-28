@@ -497,6 +497,62 @@ pub fn save_with_photos(
     written
 }
 
+/// True for the files that `import_note` takes.
+pub fn is_note(file: &Path) -> bool {
+    let name = lowercase_name(file);
+    file.is_file() && (name.ends_with(".md") || name.ends_with(".txt"))
+}
+
+/// Moves a `.md` or `.txt` file among the notes in `folder`, with a copy of the
+/// photos it has in `photos/`. A `.txt` becomes the Markdown file of a note of
+/// this `kind`. Returns where the note is, and if the old file is gone.
+pub fn import_note(folder: &Path, file: &Path, kind: Kind) -> io::Result<(PathBuf, io::Result<()>)> {
+    let from = file.parent().unwrap_or(Path::new(""));
+    if fs::canonicalize(from)? == fs::canonicalize(folder)? {
+        // One of the notes already.
+        let name = file.file_name().unwrap_or_default();
+        return Ok((folder.join(name), Ok(())));
+    }
+    let bytes = fs::read(file)?;
+    let text = decode(&bytes).ok_or(io::ErrorKind::InvalidData)?;
+    let (kind, text) = match (is_txt(file), kind) {
+        (false, _) => (self::kind(file), text),
+        (true, Kind::Plain) => (kind, from_txt(&text)),
+        (true, Kind::Markdown) => (kind, text),
+    };
+    let new = new_note_path(folder, &display_name(file), kind);
+    let photos = read_photos(from, &photo_links(&text))?;
+    save_with_photos(&new, &text, &photos)?;
+    // If the note isn't exactly the file, that goes to the trash.
+    let same = fs::read(&new).is_ok_and(|new| new == bytes);
+    let gone = if same { delete(file) } else { trash::put(&[file.to_path_buf()]) };
+    Ok((new, gone))
+}
+
+/// The text in a file of any age: UTF-8, UTF-16, or what Windows used before
+/// in western Europe. `None` if it isn't text.
+fn decode(bytes: &[u8]) -> Option<String> {
+    /// From 0x80 to 0x9F; the rest is as in Unicode.
+    const WINDOWS_1252: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+    let utf_16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<_> = bytes.chunks_exact(2).map(|pair| unit([pair[0], pair[1]])).collect();
+        String::from_utf16(&units).ok()
+    };
+    match bytes {
+        [0xef, 0xbb, 0xbf, text @ ..] => String::from_utf8(text.to_vec()).ok(),
+        [0xff, 0xfe, text @ ..] => utf_16(text, u16::from_le_bytes),
+        [0xfe, 0xff, text @ ..] => utf_16(text, u16::from_be_bytes),
+        _ if bytes.contains(&0) => None,
+        _ => Some(String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| {
+            let old = |byte: &u8| match byte {
+                0x80..=0x9f => WINDOWS_1252.chars().nth(usize::from(byte - 0x80)).unwrap_or(' '),
+                _ => char::from(*byte),
+            };
+            bytes.iter().map(old).collect()
+        })),
+    }
+}
+
 /// Deletes `file`; the error says which one it is.
 pub fn delete(file: &Path) -> io::Result<()> {
     fs::remove_file(file)
@@ -667,6 +723,23 @@ mod tests {
             assert!(!old.exists() && display_name(&new).starts_with("list"));
         }
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn old_files_are_read() {
+        let utf_16 = |unit: fn(u16) -> [u8; 2]| "\u{feff}È €".encode_utf16().flat_map(unit).collect();
+        let files: [Vec<u8>; 5] = [
+            "È €".into(),
+            "\u{feff}È €".into(),
+            utf_16(u16::to_le_bytes),
+            utf_16(u16::to_be_bytes),
+            b"\xc8 \x80".into(),
+        ];
+        for file in files {
+            assert_eq!(decode(&file).as_deref(), Some("È €"), "{file:?}");
+        }
+        assert_eq!(decode(b"\x89PNG\0"), None);
+        assert_eq!(decode(b"\x9f").as_deref(), Some("Ÿ"), "the last of the list");
     }
 
     #[test]

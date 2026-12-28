@@ -12,6 +12,7 @@ mod backup;
 mod captions;
 mod clipboard;
 mod editor;
+mod field;
 mod fonts;
 mod frame;
 mod history;
@@ -24,7 +25,6 @@ mod ocr;
 mod paths;
 mod photos;
 mod rich;
-mod scrollbar;
 mod search;
 mod settings;
 mod shutdown;
@@ -54,8 +54,8 @@ use iced::widget::{
     tooltip,
 };
 use iced::{
-    Alignment, Element, Event, Fill, Font, Length, Rectangle, Shrink, Size, Subscription, Task,
-    Theme, event, keyboard, time, window,
+    Alignment, Element, Event, Fill, Font, Length, Point, Rectangle, Shrink, Size, Subscription,
+    Task, Theme, Vector, event, keyboard, time, window,
 };
 use icons::icon;
 use legacy::OldNote;
@@ -116,6 +116,9 @@ const PHOTO_HEIGHT: f32 = 140.0;
 
 /// The menu of a note: five buttons.
 const MENU: Size = Size::new(180.0, 182.0);
+
+/// The same for the menu of the text of a note.
+const TEXT_MENU: Size = Size::new(200.0, 101.0);
 
 fn main() -> iced::Result {
     // By default glibc keeps the memory of big things that are gone: 60 MB
@@ -290,6 +293,8 @@ enum Modal {
     Photo(String),
     /// What can be done with a note, under its `row` of the list.
     NoteMenu { note: Place, row: Rectangle },
+    /// What can be done with the text of the open note, where it was clicked.
+    TextMenu(Point),
     /// Asks for the name of a note; `name` is what is typed so far.
     Rename { note: Place, name: String },
     /// Asks for the format to export a note in.
@@ -338,6 +343,8 @@ struct App {
     formatting: Formatting,
     /// What was written in the open note since it was opened.
     history: History,
+    /// What was copied last, if it was in a plain note.
+    copied: Option<rich::Copied>,
     /// The photos of the open note if it's a plain one (their links).
     attached: Vec<String>,
     /// The photos of the open note loaded so far, by link.
@@ -413,12 +420,18 @@ enum Message {
     CloseRequested,
     /// With the place of the window, to keep it for the next time.
     Quit(Option<Frame>),
-    /// Ctrl+V, when there could be photos to paste.
+    /// A right click on the text: where in the window, and in the text.
+    ShowTextMenu(Point, Point),
+    /// The selected text is about to be copied: remembers how it looks.
+    Remember,
+    Copy,
     Paste,
     Pasted(Found),
+    PastePlain,
     AddPhoto,
-    /// With the button, or dropped on the window.
     PhotoPicked(Option<PathBuf>),
+    /// A file dropped on the window.
+    Dropped(PathBuf),
     InsertPhoto,
     ExtractText,
     ConfirmDownload,
@@ -539,6 +552,7 @@ impl App {
             content: text_editor::Content::new(),
             formatting: Formatting::default(),
             history: History::default(),
+            copied: None,
             attached: Vec::new(),
             pictures: HashMap::new(),
             captions: Captions::new(),
@@ -764,11 +778,48 @@ impl App {
             }
             Message::PhotoPicked(None) => {}
             Message::PhotoPicked(Some(path)) => return self.add_photos(vec![Photo::File(path)]),
-            Message::Paste => return clipboard::read().map(Message::Pasted),
-            Message::Pasted(Found::Text(text)) => {
-                let paste = Edit::Paste(Arc::new(text));
-                return self.handle(Message::Edit(Action::Edit(paste)));
+            Message::Dropped(path) if storage::is_note(&path) => return self.import_note(&path),
+            Message::Dropped(path) => return self.update(Message::PhotoPicked(Some(path))),
+            Message::ShowTextMenu(at, inside) => {
+                if self.current.is_none() || !matches!(self.modal, Modal::None) {
+                    return Task::none();
+                }
+                if !self.has_selection() {
+                    // Not a click like the others: it doesn't tick a box.
+                    self.content.perform(Action::Click(inside));
+                    if self.part == Kind::Plain {
+                        self.formatting.moved(&self.content);
+                    }
+                }
+                self.modal = Modal::TextMenu(at);
             }
+            Message::Remember => {
+                self.copied = match self.part {
+                    Kind::Plain => self.formatting.copy(&mut self.content),
+                    Kind::Markdown => None,
+                };
+            }
+            Message::Copy => {
+                self.modal = Modal::None;
+                let _ = self.update(Message::Remember);
+                let text = self.content.selection().unwrap_or_default();
+                let focus = operation::focus(NOTE_FIELD);
+                return Task::batch([iced::clipboard::write(text), focus]);
+            }
+            Message::Paste => {
+                self.modal = Modal::None;
+                let focus = operation::focus(NOTE_FIELD);
+                return Task::batch([clipboard::read().map(Message::Pasted), focus]);
+            }
+            Message::PastePlain => {
+                self.modal = Modal::None;
+                let paste = clipboard::read_text().and_then(|text| {
+                    let paste = Edit::Paste(Arc::new(text));
+                    Task::done(Message::Edit(Action::Edit(paste)))
+                });
+                return Task::batch([paste, operation::focus(NOTE_FIELD)]);
+            }
+            Message::Pasted(Found::Text(text)) => self.paste(text),
             Message::Pasted(Found::Photos(photos)) => return self.add_photos(photos),
             Message::Pasted(Found::Problem(why)) => {
                 self.notice = Some(format!("{}: {why}", t("error")));
@@ -1212,7 +1263,7 @@ impl App {
                     Event::Window(window::Event::Unfocused) => Some(Message::Autosave),
                     Event::Window(window::Event::Focused) => Some(Message::Focused),
                     Event::Window(window::Event::FileDropped(path)) => {
-                        Some(Message::PhotoPicked(Some(path)))
+                        Some(Message::Dropped(path))
                     }
                     Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                         match key.as_ref() {
@@ -1261,6 +1312,8 @@ impl App {
         let mut layers = stack![page];
         if let Modal::NoteMenu { note, row } = &self.modal {
             layers = layers.push(self.note_menu(note, *row));
+        } else if let Modal::TextMenu(at) = self.modal {
+            layers = layers.push(self.text_menu(at));
         } else if let Some(form) = self.modal_view() {
             let form = container(form).padding([16, 24]);
             // A photo gets smaller to fit in the window, the rest scrolls.
@@ -1438,14 +1491,39 @@ impl App {
         .width(MENU.width)
         .padding(4)
         .style(style::tooltip);
-        let outside = mouse_area(space().width(Fill).height(Fill))
-            .on_press(Message::CancelModal)
-            .on_right_press(Message::CancelModal);
         // The space above gives way if there isn't enough window under the row.
         let menu = container(column![space().height(Fill), menu])
             .max_height(row.y + row.height + MENU.height)
             .padding(iced::padding::left(row.x + row.width - MENU.width));
-        opaque(stack![outside, menu])
+        opaque(stack![outside_menu(), menu])
+    }
+
+    /// The menu of the text of the open note.
+    fn text_menu(&self, at: Point) -> Element<'_, Message> {
+        let selected = self.has_selection();
+        let menu = responsive(move |window| {
+            let item = |label, message: Option<Message>| {
+                button(text(t(label)).size(13))
+                    .style(style::ghost)
+                    .padding([7, 10])
+                    .width(Fill)
+                    .on_press_maybe(message)
+            };
+            let menu = container(column![
+                item("copy", selected.then_some(Message::Copy)),
+                item("paste", Some(Message::Paste)),
+                item("paste-plain", Some(Message::PastePlain)),
+            ])
+            .width(TEXT_MENU.width)
+            .padding(4)
+            .style(style::tooltip);
+            // Near the edges it moves to stay in the window.
+            let left = at.x.min(window.width - TEXT_MENU.width).max(0.0);
+            let top = at.y.min(window.height - TEXT_MENU.height).max(0.0);
+            // A click on "Copy" with nothing to copy doesn't close it.
+            container(opaque(menu)).padding(iced::padding::left(left).top(top)).into()
+        });
+        opaque(stack![outside_menu(), menu])
     }
 
     /// The open note with its buttons above and the save status below.
@@ -1601,7 +1679,11 @@ impl App {
         }
         let looks = (self.formatting.looks.clone(), font, self.searched().to_owned());
         let editor = editor.highlight_with::<rich::Painter>(looks, rich::format);
-        scrollbar::beside(editor, |lines| Message::Edit(Action::Scroll { lines }))
+        field::with_mouse(
+            editor,
+            |lines| Message::Edit(Action::Scroll { lines }),
+            |at, inside| Message::ShowTextMenu(at, inside - Vector::new(32.0, 24.0)),
+        )
     }
 
     /// The photos of a plain note, side by side; a click shows one big.
@@ -1661,7 +1743,7 @@ impl App {
     /// The screen shown over the note, if there is one.
     fn modal_view(&self) -> Option<Element<'_, Message>> {
         let form = match &self.modal {
-            Modal::None | Modal::NoteMenu { .. } => return None,
+            Modal::None | Modal::NoteMenu { .. } | Modal::TextMenu(_) => return None,
             Modal::Password {
                 input,
                 error,
@@ -2110,6 +2192,8 @@ impl App {
     /// Forgets the password and the locked notes.
     fn close_vault(&mut self) {
         self.vault = None;
+        // It could be from a locked note.
+        self.copied = None;
         if self.current.is_some_and(|index| self.notes[index].locked()) {
             self.close_note();
         }
@@ -2151,6 +2235,31 @@ impl App {
             self.history.keep(before);
         }
         changed
+    }
+
+    fn has_selection(&self) -> bool {
+        self.content.selection().is_some_and(|text| !text.is_empty())
+    }
+
+    /// Pastes `text` in the open note, looking as it did where it was copied
+    /// if that was a plain note.
+    fn paste(&mut self, text: String) {
+        let Some(index) = self.current.filter(|_| !text.is_empty()) else {
+            return;
+        };
+        let copied = self.copied.take_if(|copied| copied.is(&text));
+        let markdown = match self.part {
+            Kind::Plain => None,
+            Kind::Markdown => copied.as_ref().and_then(rich::Copied::markdown),
+        };
+        let paste = Edit::Paste(Arc::new(markdown.unwrap_or(text)));
+        self.perform(Action::Edit(paste));
+        if let (Kind::Plain, Some(copied)) = (self.part, &copied) {
+            self.formatting.paint(&self.content, copied);
+        }
+        // It can be pasted again.
+        self.copied = copied.or(self.copied.take());
+        self.edited(index);
     }
 
     fn moment(&self) -> Moment {
@@ -2684,6 +2793,36 @@ impl App {
         Ok(())
     }
 
+    /// Moves a `.md` or `.txt` file among the notes, and opens it.
+    // winit doesn't say where in the window it was dropped: anywhere will do.
+    fn import_note(&mut self, file: &Path) -> Task<Message> {
+        if !matches!(self.modal, Modal::None) || !self.save() {
+            return Task::none();
+        }
+        let (path, gone) = match storage::import_note(&self.folder, file, self.part) {
+            Ok(imported) => imported,
+            Err(error) => {
+                let why = match error.kind() {
+                    std::io::ErrorKind::InvalidData => t("not-text"),
+                    _ => error.to_string(),
+                };
+                self.notice = Some(format!("{}: {why}", file_name(file)));
+                return Task::none();
+            }
+        };
+        let note = Place::File(path);
+        // It may not have the words.
+        let _ = self.update(Message::SearchInput(String::new()));
+        let _ = self.update(Message::ShowPart(note.kind()));
+        let _ = self.look_again();
+        let open = self.open_place(&note);
+        self.notice = Some(match gone {
+            Ok(()) => t_with("note-moved", &[("folder", self.folder.display().to_string())]),
+            Err(error) => t_with("note-copied", &[("error", error.to_string())]),
+        });
+        Task::batch([open, self.describe_next()])
+    }
+
     /// Puts a note in the trash with its photos. A locked one is deleted: in
     /// the trash everybody could read it.
     fn delete_note(&mut self, note: &Place) {
@@ -2860,7 +2999,7 @@ impl App {
             PHOTO_TYPES.contains(&storage::photo_extension(photo.path()).as_str())
         });
         if self.current.is_none() || photos.is_empty() {
-            let why = if self.current.is_none() { "no-note-open" } else { "not-a-photo" };
+            let why = if photos.is_empty() { "not-a-photo" } else { "no-note-open" };
             self.notice = Some(t(why));
             return Task::none();
         }
@@ -3248,8 +3387,14 @@ fn shortcuts(press: KeyPress) -> Option<Binding<Message>> {
             "z" if writing && press.modifiers.shift() => Some(Message::Redo),
             "z" if writing => Some(Message::Undo),
             "y" if writing => Some(Message::Redo),
-            "v" if writing && !press.modifiers.alt() && clipboard::has_photos() => {
-                Some(Message::Paste)
+            "v" if writing && !press.modifiers.alt() => Some(match press.modifiers.shift() {
+                true => Message::PastePlain,
+                false => Message::Paste,
+            }),
+            "c" | "x" if writing => {
+                let copy = if c.eq_ignore_ascii_case("c") { Binding::Copy } else { Binding::Cut };
+                let remember = Binding::Custom(Message::Remember);
+                return Some(Binding::Sequence(vec![remember, copy]));
             }
             _ => None,
         };
@@ -3314,6 +3459,14 @@ fn note_row<'a>(index: usize, note: &Note, selected: bool) -> Element<'a, Messag
     let dots = container(dots).padding([0, 8]).align_right(Fill).center_y(Fill);
     let row = mouse_area(hover(note, dots)).on_right_press(Message::ShowNoteMenu(index));
     container(row).id(row_id(index)).into()
+}
+
+/// Under an open menu: a click outside closes it.
+fn outside_menu<'a>() -> Element<'a, Message> {
+    mouse_area(space().width(Fill).height(Fill))
+        .on_press(Message::CancelModal)
+        .on_right_press(Message::CancelModal)
+        .into()
 }
 
 /// Scrolls `content`, with a thin bar that doesn't cover the text.

@@ -1366,6 +1366,124 @@ fn all_notes_are_copied_in_a_backup() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// A right click on the text opens a menu to copy and paste, with or without
+/// how the text looks.
+#[test]
+fn text_is_copied_and_pasted_with_the_right_button() {
+    let (folder, mut app) = test_app("text-menu");
+    let right_click = |app: &mut App, x: f32, y: f32| {
+        let mut ui = screen(app);
+        ui.point_at(iced::Point::new(x, y));
+        let _ = ui.simulate([Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))]);
+        let messages = ui.into_messages().collect();
+        apply(app, messages);
+    };
+    let paste = |app: &mut App, text: &str| {
+        let _ = app.update(Message::Pasted(Found::Text(text.into())));
+    };
+    let plain = |app: &mut App, text: &str| {
+        let paste = Edit::Paste(Arc::new(text.into()));
+        let _ = app.update(Message::Edit(Action::Edit(paste)));
+    };
+    let end = |app: &mut App| {
+        let _ = app.update(Message::Edit(Action::Move(Motion::DocumentEnd)));
+    };
+    new_note(&mut app, Kind::Plain);
+    let _ = app.update(Message::Format(Tool::Bold));
+    type_text(&mut app, "milk");
+    let _ = app.update(Message::Format(Tool::Bold));
+    type_text(&mut app, " and bread");
+
+    // Nothing is selected: the cursor goes there, and there is nothing to copy.
+    let _ = app.update(Message::Edit(Action::Move(Motion::DocumentStart)));
+    right_click(&mut app, 700.0, 90.0);
+    assert!(matches!(app.modal, Modal::TextMenu(_)));
+    assert_eq!(app.content.cursor().position.column, "milk and bread".len());
+    snapshot(&app, "23-text-menu");
+    let mut ui = screen(&app);
+    ui.click(t("copy").as_str()).unwrap();
+    assert_eq!(ui.into_messages().count(), 0);
+    // A click outside closes it, and doesn't reach the text.
+    click_at(&mut app, 600.0, 400.0);
+    assert!(matches!(app.modal, Modal::None));
+
+    // The selection stays, wherever the click is.
+    let _ = app.update(Message::Edit(Action::SelectAll));
+    right_click(&mut app, 990.0, 600.0);
+    assert_eq!(app.content.selection().as_deref(), Some("milk and bread"));
+    snapshot(&app, "23b-text-menu-edge");
+    click(&mut app, &t("copy"));
+    assert!(matches!(app.modal, Modal::None) && app.copied.is_some());
+
+    end(&mut app);
+    type_text(&mut app, "\n");
+    paste(&mut app, "milk and bread");
+    assert_eq!(app.note_text(), "**milk** and bread  \n**milk** and bread  ");
+    let _ = app.update(Message::Undo);
+    assert_eq!(app.note_text().trim_end(), "**milk** and bread");
+    plain(&mut app, "milk and bread");
+    assert_eq!(app.note_text(), "**milk** and bread  \nmilk and bread  ");
+    // Something else was copied since.
+    type_text(&mut app, "\n");
+    paste(&mut app, "milk");
+    assert!(app.note_text().ends_with("\nmilk  "));
+
+    // Many lines, with a title and a list, as Windows gives them back.
+    new_note(&mut app, Kind::Plain);
+    let _ = app.update(Message::Format(Tool::Heading));
+    type_text(&mut app, "Trip\n");
+    let _ = app.update(Message::Format(Tool::List));
+    type_text(&mut app, "bag ");
+    let _ = app.update(Message::Format(Tool::Italic));
+    type_text(&mut app, "red");
+    let trip = "# Trip  \n- bag *red*  ";
+    assert_eq!(app.note_text(), trip);
+    let _ = app.update(Message::Edit(Action::SelectAll));
+    let _ = app.update(Message::Copy);
+    end(&mut app);
+    // The second one ends the list.
+    type_text(&mut app, "\n\n");
+    paste(&mut app, "Trip\r\n• bag red");
+    assert_eq!(app.note_text(), format!("{trip}\n{trip}"));
+    // In a Markdown note its signs show.
+    new_note(&mut app, Kind::Markdown);
+    paste(&mut app, "Trip\n• bag red");
+    assert_eq!(app.content.text(), trip.trim_end());
+
+    // Part of a word, over a selection; and Markdown copied stays as it is.
+    new_note(&mut app, Kind::Plain);
+    let _ = app.update(Message::Format(Tool::Bold));
+    type_text(&mut app, "abcd");
+    for _ in 0..2 {
+        let _ = app.update(Message::Edit(Action::Select(Motion::Left)));
+    }
+    let _ = app.update(Message::Copy);
+    new_note(&mut app, Kind::Plain);
+    type_text(&mut app, "xyz");
+    let _ = app.update(Message::Edit(Action::Select(Motion::Left)));
+    paste(&mut app, "cd");
+    assert_eq!(app.note_text(), "xy**cd**  ");
+    new_note(&mut app, Kind::Markdown);
+    type_text(&mut app, "**x**");
+    let _ = app.update(Message::Edit(Action::SelectAll));
+    let _ = app.update(Message::Copy);
+    assert!(app.copied.is_none());
+    paste(&mut app, "");
+    assert_eq!(app.content.text(), "**x**", "nothing to paste");
+
+    // It doesn't tick a box, nor open under another screen.
+    new_note(&mut app, Kind::Plain);
+    let _ = app.update(Message::Format(Tool::Checklist));
+    type_text(&mut app, "tea");
+    let to_do = app.note_text();
+    right_click(&mut app, 308.0, 90.0);
+    assert!(matches!(app.modal, Modal::TextMenu(_)) && app.note_text() == to_do);
+    let _ = app.update(Message::ShowSettings);
+    right_click(&mut app, 900.0, 300.0);
+    assert!(matches!(app.modal, Modal::Settings { .. }));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// Ctrl+Z takes back a word, a button or a paste at a time, with how the text
 /// looked; Ctrl+Y does it again.
 #[test]
@@ -1833,6 +1951,76 @@ fn photos_can_be_pasted_and_dropped() {
     assert!(app.vault.as_ref().unwrap().get("photos/photo.png") == Some(&png[..]));
     assert_eq!(photos(&app), 3, "a copy in the clear");
 
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A `.md` file dropped on the window is moved among the notes; a `.txt` one
+/// becomes a note of the part that shows.
+#[test]
+fn dropped_files_become_notes() {
+    let (folder, mut app) = test_app("drop");
+    let from = folder.join("from");
+    let file = |name: &str, bytes: &[u8]| {
+        let path = from.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let drop_file = |app: &mut App, path: &Path| {
+        let _ = app.update(Message::Dropped(path.to_path_buf()));
+        app.current_place()
+    };
+    let saved = |app: &App, name: &str| std::fs::read_to_string(app.folder.join(name)).unwrap();
+    new_note(&mut app, Kind::Plain);
+    type_text(&mut app, "typing");
+
+    // It opens in its part, just as it was, and what was typed is saved.
+    let trip = file("Trip.md", b"# Trip\r\n**day**");
+    assert_eq!(drop_file(&mut app, &trip), Some(Place::File(app.folder.join("Trip.md"))));
+    assert!(app.part == Kind::Markdown && !trip.exists());
+    assert_eq!(saved(&app, "Trip.md"), "# Trip\r\n**day**");
+    assert_eq!(app.notes.len(), 2);
+    let moved = t_with("note-moved", &[("folder", app.folder.display().to_string())]);
+    assert!(shows(&app, &moved) && !app.dirty);
+    snapshot(&app, "24-dropped");
+
+    // The same name again, with photos: one of them has a name that is taken.
+    let trip = file("Trip.md", b"![](photos/a.jpg) ![](photos/gone.jpg)");
+    let photo = file("photos/a.jpg", b"new");
+    storage::save(&app.folder.join("photos/a.jpg"), "someone else's").unwrap();
+    drop_file(&mut app, &trip);
+    assert_eq!(saved(&app, "Trip 2.md"), "![](photos/a-2.jpg) ![](photos/gone.jpg)");
+    assert_eq!(saved(&app, "photos/a-2.jpg"), "new");
+    assert_eq!(saved(&app, "photos/a.jpg"), "someone else's");
+    assert!(!trip.exists() && photo.exists(), "other files may use the photo");
+
+    // Text: in the Markdown part as it is, in the other one what it shows.
+    let list = file("List.TXT", b"**perch\xe9**\r\n# milk");
+    drop_file(&mut app, &list);
+    assert_eq!(saved(&app, "List.md"), "**perché**\r\n# milk");
+    let _ = app.update(Message::ShowPart(Kind::Plain));
+    let list = file("List.txt", "**perché**\r\n# milk".as_bytes());
+    drop_file(&mut app, &list);
+    assert!(app.part == Kind::Plain && !list.exists());
+    assert_eq!(app.content.text(), "**perché**\n# milk");
+    assert_eq!(saved(&app, "List.note.md"), "\\*\\*perché\\*\\*  \n\\# milk  ");
+
+    // Not text, one of the notes, not a note: nothing moves.
+    let count = app.notes.len();
+    let picture = file("picture.txt", b"\x89PNG\0\0");
+    drop_file(&mut app, &picture);
+    assert!(picture.exists() && app.notice.as_ref().unwrap().contains(&t("not-text")));
+    let old = app.folder.join("Trip.md");
+    assert_eq!(drop_file(&mut app, &old), Some(Place::File(old.clone())));
+    assert!(old.exists());
+    let pdf = file("list.pdf", b"x");
+    drop_file(&mut app, &pdf);
+    assert!(pdf.exists() && app.notice == Some(t("not-a-photo")));
+    // Nor under another screen.
+    let later = file("Later.md", b"x");
+    let _ = app.update(Message::ShowSettings);
+    drop_file(&mut app, &later);
+    assert!(later.exists() && app.notes.len() == count);
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

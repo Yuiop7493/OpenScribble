@@ -23,6 +23,10 @@ In both:
 
 - **Photos** come in with the button, with Ctrl+V (a screenshot, or files copied
   from their folder) or dropped on the window.
+- **Files become notes** when you drop them on the window: a `.md` file is moved
+  to the notes folder, with a copy of the photos it has in `photos/`. A `.txt`
+  file becomes a `.md` one, in the part that is open, and the old file goes to
+  the trash.
 - **A menu for each note** of the list, to pin, rename, export, lock or delete it:
   the three dots that show under the pointer, or a right click. The list shows
   the note's name, or its first line until you give it one.
@@ -36,6 +40,9 @@ In both:
   pointer on it in a preview.
 - **Links** open with Ctrl+click, in the text too: `https://…`, `www.…` and those
   of Markdown.
+- **A right click on the text** opens a menu to copy and paste. What is copied
+  from a plain note keeps its formatting, unless you choose "Paste without
+  formatting" (Ctrl+Shift+V); text from other programs comes in without.
 - **Undo** (Ctrl+Z) and redo (Ctrl+Y or Ctrl+Shift+Z), formatting included, as
   long as the note stays open. Photos added or removed aren't undone.
 - **Deleted notes go to the system's trash**, with their photos. Locked ones

@@ -1,4 +1,4 @@
-//! Ctrl+V with photos in the clipboard: iced only reads text there.
+//! What Ctrl+V pastes, photos too: iced only reads text there.
 
 use iced::Task;
 
@@ -7,7 +7,6 @@ use crate::photos::Photo;
 /// What the clipboard has for a note.
 #[derive(Debug, Clone)]
 pub enum Found {
-    #[cfg_attr(windows, allow(dead_code))]
     Text(String),
     Photos(Vec<Photo>),
     /// Why it can't be read.
@@ -15,7 +14,7 @@ pub enum Found {
 }
 
 #[cfg(windows)]
-pub use windows::{has_photos, read};
+pub use windows::{read, read_text};
 
 #[cfg(windows)]
 mod windows {
@@ -39,18 +38,29 @@ mod windows {
 
     /// True if Ctrl+V is about photos. Programs such as Excel copy a picture
     /// with the text: then it's about the text.
-    pub fn has_photos() -> bool {
+    fn has_photos() -> bool {
         let there = raw::is_format_avail;
         let picture = there(formats::CF_DIB) || there(png());
         there(formats::CF_HDROP) || picture && !there(formats::CF_UNICODETEXT)
     }
 
-    fn copied() -> SysResult<Copied> {
-        // With the app's window, so a program that hands over what was copied
-        // knows who asks. This runs on the thread of the window.
+    /// With the app's window, so a program that hands over what was copied
+    /// knows who asks; iced doesn't say it. This runs on the thread of the
+    /// window.
+    fn open() -> SysResult<Clipboard> {
         // SAFETY: it only reads which one it is.
-        let window = unsafe { GetActiveWindow() };
-        let _open = Clipboard::new_attempts_for(window, 10)?;
+        Clipboard::new_attempts_for(unsafe { GetActiveWindow() }, 10)
+    }
+
+    /// The text to paste, if there is some.
+    pub fn read_text() -> Task<Option<String>> {
+        let mut text = Vec::new();
+        let read = open().and_then(|_open| raw::get_string(&mut text));
+        Task::done(read.ok().and_then(|_| String::from_utf8(text).ok()))
+    }
+
+    fn copied() -> SysResult<Copied> {
+        let _open = open()?;
         let mut bytes = Vec::new();
         if raw::is_format_avail(formats::CF_HDROP) {
             let mut files = Vec::new();
@@ -66,6 +76,9 @@ mod windows {
     }
 
     pub fn read() -> Task<Found> {
+        if !has_photos() {
+            return read_text().map(|text| Found::Text(text.unwrap_or_default()));
+        }
         let copied = copied();
         // Making a PNG of a whole screen takes a moment.
         let photos = move || match copied.map_err(|error| error.to_string())? {
@@ -83,7 +96,7 @@ mod windows {
 }
 
 #[cfg(unix)]
-pub use unix::{has_photos, read};
+pub use unix::{read, read_text};
 
 #[cfg(unix)]
 mod unix {
@@ -96,9 +109,8 @@ mod unix {
 
     use crate::i18n::t_with;
 
-    /// Only `read` can tell.
-    pub fn has_photos() -> bool {
-        true
+    pub fn read_text() -> Task<Option<String>> {
+        iced::clipboard::read()
     }
 
     /// Text comes from iced. For the rest there are the desktops' own programs,

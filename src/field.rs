@@ -1,5 +1,5 @@
-//! The scrollbar of the field where notes are written: iced's text editor
-//! scrolls, but has none and doesn't say where it is.
+//! What iced's text editor doesn't have, for the field where notes are written:
+//! a scrollbar (it scrolls, but doesn't say where it is) and a right click.
 
 use std::cell::Cell;
 
@@ -17,20 +17,24 @@ const MARGIN: f32 = 2.0;
 const MIN_LENGTH: f32 = 24.0;
 
 /// `field`, a text editor, with a bar on its right side while its text is
-/// longer than it. `scroll` makes the message that scrolls by so many lines.
-pub fn beside<'a, Message: 'a>(
+/// longer than it. `scroll` makes the message that scrolls by so many lines;
+/// `right_click` the one for a click there: in the window, and in the field.
+pub fn with_mouse<'a, Message: 'a>(
     field: impl Into<Element<'a, Message>>,
     scroll: impl Fn(i32) -> Message + 'a,
+    right_click: impl Fn(Point, Point) -> Message + 'a,
 ) -> Element<'a, Message> {
-    Element::new(Beside {
+    Element::new(Field {
         field: field.into(),
         scroll: Box::new(scroll),
+        right_click: Box::new(right_click),
     })
 }
 
-struct Beside<'a, Message> {
+struct Field<'a, Message> {
     field: Element<'a, Message>,
     scroll: Box<dyn Fn(i32) -> Message + 'a>,
+    right_click: Box<dyn Fn(Point, Point) -> Message + 'a>,
 }
 
 #[derive(Default)]
@@ -111,7 +115,7 @@ fn rail(bounds: Rectangle) -> Rectangle {
     }
 }
 
-impl<Message> Beside<'_, Message> {
+impl<Message> Field<'_, Message> {
     fn drag(&self, state: &State, y: f32, bounds: Rectangle, shell: &mut Shell<'_, Message>) {
         let (Some(lines), Some(grabbed)) = (state.lines.get(), state.grabbed) else {
             return;
@@ -126,7 +130,7 @@ impl<Message> Beside<'_, Message> {
     }
 }
 
-impl<Message> Widget<Message, Theme, Renderer> for Beside<'_, Message> {
+impl<Message> Widget<Message, Theme, Renderer> for Field<'_, Message> {
     fn size(&self) -> Size<Length> {
         self.field.as_widget().size()
     }
@@ -226,6 +230,14 @@ impl<Message> Widget<Message, Theme, Renderer> for Beside<'_, Message> {
                 if state.grabbed.is_some() =>
             {
                 state.grabbed = None;
+                shell.capture_event();
+            }
+            (Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)), _)
+                if cursor.is_over(bounds) =>
+            {
+                let at = cursor.position().unwrap_or_default();
+                let inside = at - Vector::new(bounds.x, bounds.y);
+                shell.publish((self.right_click)(at, inside));
                 shell.capture_event();
             }
             _ => self.field.as_widget_mut().update(
