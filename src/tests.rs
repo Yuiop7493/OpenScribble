@@ -460,6 +460,8 @@ fn long_notes_leave_the_margins_empty() {
                 let picture = ::image::open(picture).unwrap().to_rgba8();
                 let scale = picture.width() as f32 / size.width;
                 let text = field.shrink(iced::padding::horizontal(32).top(24).bottom(12));
+                // Without the scrollbar.
+                let field = field.shrink(iced::padding::right(10));
                 let mut written = false;
                 for (x, y, color) in picture.enumerate_pixels() {
                     let place = iced::Point::new(x as f32 / scale, y as f32 / scale);
@@ -474,6 +476,76 @@ fn long_notes_leave_the_margins_empty() {
         }
     }
     drop(app);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A long note has a scrollbar, that can be dragged; a short one doesn't.
+#[test]
+fn long_notes_have_a_scrollbar() {
+    let (folder, mut app) = test_app("scrollbar");
+    // Where the bar is, from the top of the field: its two ends.
+    let bar = |app: &App| {
+        let mut ui = screen(app);
+        let field = ui.find(iced::widget::Id::from(NOTE_FIELD)).unwrap().bounds();
+        let picture = ::image::open(save_picture(&mut ui, &folder.join("bar"))).unwrap();
+        let picture = picture.to_rgba8();
+        let scale = picture.height() as f32 / 700.0;
+        let line = style::DARK.line.into_rgba8();
+        let x = ((field.x + field.width - 5.0) * scale) as u32;
+        let from = (field.y * scale) as u32;
+        let to = ((field.y + field.height) * scale) as u32;
+        let rows: Vec<_> = (from..to).filter(|&y| picture.get_pixel(x, y).0 == line).collect();
+        let place = |y: &u32| *y as f32 / scale - field.y;
+        Some((place(rows.first()?), place(rows.last()?), field))
+    };
+    // Takes the bar at `from` and leaves it at `to`, both from the field's top.
+    let drag = |app: &mut App, field: Rectangle, from: f32, to: f32| {
+        let mut ui = screen(app);
+        // The bar is where it was drawn last.
+        save_picture(&mut ui, &folder.join("bar"));
+        let point = |y| iced::Point::new(field.x + field.width - 5.0, field.y + y);
+        ui.point_at(point(from));
+        let button = mouse::Button::Left;
+        let _ = ui.simulate([Event::Mouse(mouse::Event::ButtonPressed(button))]);
+        ui.point_at(point(to));
+        let position = point(to);
+        let _ = ui.simulate([
+            Event::Mouse(mouse::Event::CursorMoved { position }),
+            Event::Mouse(mouse::Event::ButtonReleased(button)),
+            Event::Mouse(mouse::Event::CursorMoved { position: point(from) }),
+        ]);
+        let messages: Vec<_> = ui.into_messages().collect();
+        let scrolls = |m: &Message| matches!(m, Message::Edit(Action::Scroll { .. }));
+        assert!(messages.iter().all(scrolls), "{messages:?}");
+        apply(app, messages);
+    };
+    for kind in [Kind::Plain, Kind::Markdown] {
+        new_note(&mut app, kind);
+        type_text(&mut app, "short");
+        assert!(bar(&app).is_none());
+        // Lines, and paragraphs that take many of them.
+        let text = "line\n".repeat(60) + &"many words ".repeat(300) + &"\nline".repeat(60);
+        let paste = Edit::Paste(Arc::new(text));
+        let _ = app.update(Message::Edit(Action::Edit(paste)));
+        // The cursor is at the end, and the note too.
+        let (_, end, field) = bar(&app).unwrap();
+        assert!(field.height - end < 5.0, "{end} of {}", field.height);
+        snapshot(&app, "22-scrollbar");
+        let _ = app.update(Message::Edit(Action::Scroll { lines: -9999 }));
+        let (start, end, _) = bar(&app).unwrap();
+        assert!(start < 5.0 && end < field.height * 0.5, "{start} {end}");
+
+        drag(&mut app, field, start + 5.0, 300.0);
+        let (middle, _, _) = bar(&app).unwrap();
+        assert!((middle - 295.0).abs() < 15.0, "{middle}");
+        drag(&mut app, field, middle + 5.0, 9999.0);
+        drag(&mut app, field, field.height - 9.0, 9999.0);
+        assert!(field.height - bar(&app).unwrap().1 < 5.0);
+        // A click where the bar isn't brings it there.
+        drag(&mut app, field, 3.0, 3.0);
+        assert!(bar(&app).unwrap().0 < 5.0);
+        assert!(app.note_text().starts_with("short"));
+    }
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

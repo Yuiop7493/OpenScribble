@@ -24,6 +24,7 @@ mod ocr;
 mod paths;
 mod photos;
 mod rich;
+mod scrollbar;
 mod search;
 mod settings;
 mod shutdown;
@@ -1599,7 +1600,8 @@ impl App {
             editor = editor.on_action(Message::Edit);
         }
         let looks = (self.formatting.looks.clone(), font, self.searched().to_owned());
-        editor.highlight_with::<rich::Painter>(looks, rich::format).into()
+        let editor = editor.highlight_with::<rich::Painter>(looks, rich::format);
+        scrollbar::beside(editor, |lines| Message::Edit(Action::Scroll { lines }))
     }
 
     /// The photos of a plain note, side by side; a click shows one big.

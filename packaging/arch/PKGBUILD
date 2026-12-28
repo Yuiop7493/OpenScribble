@@ -11,7 +11,7 @@
 
 pkgbase=openscribble
 pkgname=('openscribble' 'openscribble-noocr')
-pkgver=1.1.0
+pkgver=1.1.1
 pkgrel=1
 pkgdesc="Local-first notes app with Markdown, photos, text recognition and locked notes"
 arch=('x86_64')
